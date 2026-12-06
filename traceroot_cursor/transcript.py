@@ -69,8 +69,8 @@ def _blocks(rec: dict) -> list:
     return [b for b in content or [] if isinstance(b, dict)]
 
 
-def _joined_text(rec: dict) -> str:
-    return "\n".join(b.get("text") or "" for b in _blocks(rec) if b.get("type") == "text")
+def _joined_text(blocks: list) -> str:
+    return "\n".join(b.get("text") or "" for b in blocks if b.get("type") == "text")
 
 
 def clean_user_text(text: str) -> str:
@@ -102,20 +102,22 @@ def all_turns(records: list[dict]) -> list[Turn]:
     """Return every turn in the transcript, oldest first."""
     turns: list[Turn] = []
     for rec in records:
-        if rec.get("role") == "user":
-            turns.append(Turn(len(turns), clean_user_text(_joined_text(rec))))
+        role = rec.get("role")
+        if role == "user":
+            turns.append(Turn(len(turns), clean_user_text(_joined_text(_blocks(rec)))))
         elif not turns:
             continue
         elif rec.get("type") == "turn_ended":
             turns[-1].ended = True
             turns[-1].status = _end_status(rec)
-        elif rec.get("role") == "assistant":
+        elif role == "assistant":
+            blocks = _blocks(rec)
             tool_calls = [
                 _tool_call(b.get("name"), b.get("input"))
-                for b in _blocks(rec)
+                for b in blocks
                 if b.get("type") == "tool_use"
             ]
-            text = _joined_text(rec).replace(_REDACTED, "").strip()
+            text = _joined_text(blocks).replace(_REDACTED, "").strip()
             turns[-1].steps.append(Step(text, tool_calls))
     return turns
 

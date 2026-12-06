@@ -58,7 +58,7 @@ def _span_text(s, max_chars: int) -> str:
 def _same_input(event: dict, call_input) -> bool:
     if call_input is None:
         return False  # a missing input proves nothing
-    if event.get("tool_input_hash") == input_hash(call_input):
+    if (fingerprint := event.get("tool_input_hash")) and fingerprint == input_hash(call_input):
         return True
     # Also for a cut input: a turn built from events holds the same cut copy.
     a = event.get("tool_input")

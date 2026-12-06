@@ -84,14 +84,13 @@ def _load_runs(dirs: list[Path], events: list[dict], since_ns: int) -> list[dict
         for turn in turns:
             # The recorded task can be cut in the middle, so compare its start.
             head = _norm(turn.user_text)[:200]
-            stop = next((e for e in stops if _norm(e.get("task"))[:200] == head), None)
+            only_stop = stops[0] if len(turns) == len(stops) == 1 else {}
+            stop = next((e for e in stops if _norm(e.get("task"))[:200] == head), only_stop)
             if stop:
                 stops.remove(stop)
-            elif len(turns) == len(stops) == 1:
-                stop = stops[0]
-            stop = stop or {}
-            end_ns = event_ns(stop) or mtime_ns
-            runs.append({"id": f.stem, "turn": turn, "stop": stop, "end_ns": end_ns})
+            runs.append(
+                {"id": f.stem, "turn": turn, "stop": stop, "end_ns": event_ns(stop) or mtime_ns}
+            )
     return sorted(runs, key=lambda r: (r["end_ns"], r["turn"].index))
 
 
@@ -100,11 +99,6 @@ def _background(call: dict) -> bool:
     return (
         call["name"] == "Task" and isinstance(args, dict) and args.get("run_in_background") is True
     )
-
-
-def _unfinished_background(call: dict) -> bool:
-    sub = call.get("subagent")
-    return _background(call) and not (sub and (sub["stop"] or sub["turn"]["ended"]))
 
 
 def attach_subagents(
@@ -134,21 +128,21 @@ def attach_subagents(
         nonlocal waiting
         groups: dict[str, list[dict]] = {}
         for call in (c for step in parent.steps for c in step.tool_calls):
-            if _prompt(call):
-                groups.setdefault(_prompt(call), []).append(call)
+            if prompt := _prompt(call):
+                groups.setdefault(prompt, []).append(call)
         if not groups:
             return
         if depth > MAX_DEPTH:
             debug_log(f"stop: left out subagents nested deeper than {MAX_DEPTH}")
             return
 
-        runs = _load_runs(dirs, parent_events, since_ns)
+        runs_by_prompt: dict[str, list[dict]] = {}
+        for run in _load_runs(dirs, parent_events, since_ns):
+            runs_by_prompt.setdefault(_norm(run["turn"].user_text), []).append(run)
         linked = []
         for prompt, calls in groups.items():
             same = [
-                r
-                for r in runs
-                if _norm(r["turn"].user_text) == prompt and (r["id"], r["turn"].index) not in taken
+                r for r in runs_by_prompt.get(prompt, ()) if (r["id"], r["turn"].index) not in taken
             ]
             unlinked = []
             pairs = []
@@ -168,8 +162,8 @@ def attach_subagents(
                 if run:
                     same.remove(run)
                     pairs.append((call, run))
-                else:
-                    waiting |= _unfinished_background(call)
+                elif _background(call):
+                    waiting |= not (previous["stop"] or previous["turn"]["ended"])
             # Two calls with one prompt but a single run: whose it is, is unknown.
             if len(same) >= len(unlinked) and unlinked:
                 pairs.extend(zip(unlinked, same[-len(unlinked) :]))
