@@ -6,14 +6,14 @@ FIXTURE = Path(__file__).parent / "fixtures" / "two-turn" / "transcript.jsonl"
 
 
 def test_last_turn_is_the_second_user_turn():
-    turn = transcript.last_turn(transcript.read_records(str(FIXTURE)))
+    turn = transcript.all_turns(transcript.read_records(str(FIXTURE)))[-1]
     assert turn.index == 1
     assert turn.user_text == "Run it and list the folder."
     assert turn.ended is True
 
 
 def test_last_turn_drops_redacted_text_and_keeps_tool_order():
-    turn = transcript.last_turn(transcript.read_records(str(FIXTURE)))
+    turn = transcript.all_turns(transcript.read_records(str(FIXTURE)))[-1]
     assert len(turn.steps) == 2
     assert turn.steps[0].text == ""
     assert [c["name"] for c in turn.steps[0].tool_calls] == ["Shell", "Glob"]
@@ -24,9 +24,31 @@ def test_half_written_last_line_is_skipped(tmp_path):
     path.write_text(FIXTURE.read_text() + '{"role": "assist')
     records = transcript.read_records(str(path))
     assert len(records) == 8
-    assert len(transcript.last_turn(records).steps) == 2
+    assert len(transcript.all_turns(records)[-1].steps) == 2
 
 
 def test_no_user_lines_gives_no_turn():
     records = [{"role": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}}]
-    assert transcript.last_turn(records) is None
+    assert transcript.all_turns(records) == []
+
+
+def test_half_written_character_is_skipped(tmp_path):
+    """Cursor can be halfway through an emoji when stop reads the file."""
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(FIXTURE.read_bytes() + '{"role": "assistant", "x": "👋'.encode()[:-1])
+    assert len(transcript.read_records(str(path))) == 8
+
+
+def test_non_string_tool_name_becomes_string():
+    """A transcript with a number as tool name must not put a number in a span name."""
+    records = [
+        {"role": "user", "message": {"content": "<user_query>go</user_query>"}},
+        {
+            "role": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": 42, "input": {}}]},
+        },
+    ]
+
+    turn = transcript.all_turns(records)[0]
+
+    assert turn.steps[0].tool_calls == [{"name": "42", "input": {}}]

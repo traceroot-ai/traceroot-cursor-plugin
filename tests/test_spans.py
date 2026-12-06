@@ -7,19 +7,13 @@ def _turn(*calls):
     )
 
 
+def _event(ts_ns, name, **fields):
+    return {"event": "postToolUse", "ts_ns": ts_ns, "tool_name": name, **fields}
+
+
 def test_match_by_input_works_when_events_arrive_out_of_order():
-    shell_ev = {
-        "event": "postToolUse",
-        "ts_ns": 2,
-        "tool_name": "Shell",
-        "tool_input": {"command": "ls"},
-    }
-    glob_ev = {
-        "event": "postToolUse",
-        "ts_ns": 1,
-        "tool_name": "Glob",
-        "tool_input": {"glob_pattern": "*"},
-    }
+    shell_ev = _event(2, "Shell", tool_input={"command": "ls"})
+    glob_ev = _event(1, "Glob", tool_input={"glob_pattern": "*"})
     turn = _turn(
         {"name": "Shell", "input": {"command": "ls"}},
         {"name": "Glob", "input": {"glob_pattern": "*"}},
@@ -30,20 +24,15 @@ def test_match_by_input_works_when_events_arrive_out_of_order():
 
 
 def test_match_falls_back_to_tool_name_when_input_differs():
-    ev = {
-        "event": "postToolUse",
-        "ts_ns": 1,
-        "tool_name": "Shell",
-        "tool_input": {"command": "pwd"},
-    }
+    ev = _event(1, "Shell", tool_input={"command": "pwd"})
     turn = _turn({"name": "Shell", "input": {"command": "ls"}})
     assert spans.match_tool_events(turn, [ev])[(0, 0)] is ev
 
 
 def test_parallel_same_name_calls_with_unmatched_input_get_no_output():
     # b.py finished first, so end-time order is the reverse of call order.
-    b_ev = {"event": "postToolUse", "ts_ns": 1, "tool_name": "Read", "tool_input": "b"}
-    a_ev = {"event": "postToolUse", "ts_ns": 2, "tool_name": "Read", "tool_input": "a"}
+    b_ev = _event(1, "Read", tool_input="b")
+    a_ev = _event(2, "Read", tool_input="a")
     turn = _turn(
         {"name": "Read", "input": {"path": "a.py"}},
         {"name": "Read", "input": {"path": "b.py"}},
@@ -52,8 +41,8 @@ def test_parallel_same_name_calls_with_unmatched_input_get_no_output():
 
 
 def test_missing_input_does_not_count_as_a_match():
-    no_input = {"event": "postToolUse", "ts_ns": 1, "tool_name": "Shell"}
-    read_ev = {"event": "postToolUse", "ts_ns": 2, "tool_name": "Read"}
+    no_input = _event(1, "Shell")
+    read_ev = _event(2, "Read")
     turn = _turn({"name": "Read", "input": None}, {"name": "Shell", "input": None})
     out = spans.match_tool_events(turn, [no_input, read_ev])
     assert out[(0, 0)] is read_ev
@@ -61,19 +50,14 @@ def test_missing_input_does_not_count_as_a_match():
 
 
 def test_match_falls_back_to_position_when_names_differ_but_counts_match():
-    ev = {"event": "postToolUse", "ts_ns": 1, "tool_name": "Other", "tool_input": {"x": 1}}
+    ev = _event(1, "Other", tool_input={"x": 1})
     turn = _turn({"name": "Read", "input": {"path": "a"}})
     assert spans.match_tool_events(turn, [ev])[(0, 0)] is ev
 
 
 def test_unmatched_shell_event_pairs_with_no_call():
     """Which of two Shell calls ran is unknown; the first must not take the output."""
-    ev = {
-        "event": "postToolUse",
-        "ts_ns": 1,
-        "tool_name": "Shell",
-        "tool_input": {"command": "whoami"},
-    }
+    ev = _event(1, "Shell", tool_input={"command": "whoami"})
     turn = _turn(
         {"name": "Shell", "input": {"command": "ls"}},
         {"name": "Shell", "input": {"command": "pwd"}},

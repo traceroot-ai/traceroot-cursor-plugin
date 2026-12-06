@@ -20,6 +20,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .text import event_ns
+from .transcript import read_records
+
 try:
     import fcntl
 except ImportError:  # Windows: run without a lock rather than fail
@@ -43,10 +46,10 @@ class ConversationState:
     # User lines in the transcript at the last sent turn. Fewer lines later means
     # Cursor rewrote the transcript, so a lower last index is a new turn, not lag.
     last_turn_count: int = 0
-    # Prompt head of a turn built from hook events whose line was not on disk yet.
-    # last_turn_index then points at where that line should land; a different
-    # prompt at that index is a new turn (the predicted line never came).
-    predicted_prompt: str | None = None
+    # Prompt head of the turn at last_turn_index. A different prompt at that index
+    # is a new turn: the user edited and resent the message.
+    last_prompt: str | None = None
+    last_prompt_cut: bool = False  # last_prompt is only the start of the prompt
     git_repo: str | None = None
     git_ref: str | None = None
 
@@ -61,22 +64,24 @@ def _dir(conversation_id: str) -> Path:
     return d
 
 
+def _replace(f: Path, text: str) -> None:
+    """Write a file in one step, so a killed hook never leaves half of it."""
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, f)
+
+
 @contextmanager
 def conversation_lock(conversation_id: str):
-    with open(_dir(conversation_id) / ".lock", "a+") as fh:
+    with open(_dir(conversation_id) / ".lock", "a+") as fh:  # closing the file unlocks it
         if fcntl:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if fcntl:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        yield
 
 
 def load_state(conversation_id: str) -> ConversationState:
-    f = _dir(conversation_id) / "state.json"
     try:
-        data = json.loads(f.read_text())
+        data = json.loads((_dir(conversation_id) / "state.json").read_text())
         known = {k: v for k, v in data.items() if k in ConversationState.__dataclass_fields__}
         return ConversationState(**known)
     except Exception:
@@ -84,10 +89,7 @@ def load_state(conversation_id: str) -> ConversationState:
 
 
 def save_state(conversation_id: str, st: ConversationState) -> None:
-    f = _dir(conversation_id) / "state.json"
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps(asdict(st)))
-    os.replace(tmp, f)
+    _replace(_dir(conversation_id) / "state.json", json.dumps(asdict(st)))
 
 
 def append_event(conversation_id: str, event: dict) -> None:
@@ -97,30 +99,29 @@ def append_event(conversation_id: str, event: dict) -> None:
 
 
 def read_events(conversation_id: str) -> list[dict]:
-    f = _dir(conversation_id) / "events.jsonl"
-    out = []
-    try:
-        for line in f.read_text(encoding="utf-8").splitlines():
-            try:
-                out.append(json.loads(line))
-            except Exception:
-                continue
-    except FileNotFoundError:
-        pass
-    return out
+    return read_records(_dir(conversation_id) / "events.jsonl")
 
 
 def write_events(conversation_id: str, events: list[dict]) -> None:
     """Replace the event file. Call with the conversation lock held."""
-    f = _dir(conversation_id) / "events.jsonl"
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text("".join(json.dumps(e, default=str) + "\n" for e in events), encoding="utf-8")
-    os.replace(tmp, f)
+    text = "".join(json.dumps(e, default=str) + "\n" for e in events)
+    _replace(_dir(conversation_id) / "events.jsonl", text)
 
 
-def drop_stale(events: list[dict], now_ns: int | None = None) -> list[dict]:
-    now_ns = now_ns or time.time_ns()
-    return [e for e in events if now_ns - int(e.get("ts_ns") or 0) < EVENT_TTL_NS]
+def drop_stale(events: list[dict]) -> list[dict]:
+    now_ns = time.time_ns()
+    return [e for e in events if now_ns - event_ns(e) < EVENT_TTL_NS]
+
+
+def drop_stale_everywhere() -> None:
+    """Drop expired events of every conversation, also ones that never get another stop."""
+    for f in STATE_ROOT.glob("*/events.jsonl"):
+        cid = f.parent.name
+        with conversation_lock(cid):
+            events = read_events(cid)
+            kept = drop_stale(events)
+            if len(kept) < len(events):
+                write_events(cid, kept)
 
 
 def _pending_dir(conversation_id: str) -> Path:
@@ -138,10 +139,8 @@ def _key_of(f: Path) -> str | None:
 def _pending_file(conversation_id: str, key: str) -> Path | None:
     # Match the key part exactly: a glob on "*-1.json" also finds "...-turn-1.json".
     want = _safe(key)
-    return next(
-        (f for f in _pending_dir(conversation_id).glob("*.json") if _key_of(f) == want),
-        None,
-    )
+    files = _pending_dir(conversation_id).glob("*.json")
+    return next((f for f in files if _key_of(f) == want), None)
 
 
 def save_pending(conversation_id: str, key: str, record: dict) -> list[str]:
@@ -151,16 +150,12 @@ def save_pending(conversation_id: str, key: str, record: dict) -> list[str]:
     Returns the keys dropped to stay within PENDING_MAX.
     """
     d = _pending_dir(conversation_id)
-    f = d / f"{int(record['stop_ns']):020d}-{_safe(key)}.json"
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, default=str), encoding="utf-8")
-    os.replace(tmp, f)
-    dropped = []
-    turns = [p for p in sorted(d.glob("*.json")) if _key_of(p)]
-    for old in turns[:-PENDING_MAX]:
+    name = f"{int(record['stop_ns']):020d}-{_safe(key)}.json"
+    _replace(d / name, json.dumps(record, default=str))
+    dropped = [p for p in sorted(d.glob("*.json")) if _key_of(p)][:-PENDING_MAX]
+    for old in dropped:
         old.unlink(missing_ok=True)
-        dropped.append(_key_of(old))
-    return dropped
+    return [_key_of(old) for old in dropped]
 
 
 def has_pending(conversation_id: str, key: str) -> bool:

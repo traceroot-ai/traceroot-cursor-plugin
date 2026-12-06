@@ -25,7 +25,8 @@ _REDACTED = "[REDACTED]"
 @dataclass
 class Step:
     text: str
-    tool_calls: list = field(default_factory=list)  # [{"name": str, "input": Any}]
+    # [{"name": str, "input": Any}], plus "subagent" on a call that started one (subagents.py)
+    tool_calls: list = field(default_factory=list)
 
 
 @dataclass
@@ -36,15 +37,18 @@ class Turn:
     ended: bool = False  # a turn_ended marker follows the user line
 
 
-def read_records(path: str) -> list[dict]:
+def turn_from_dict(data: dict) -> Turn:
+    """Undo dataclasses.asdict for a turn read back from a pending file."""
+    return Turn(**{**data, "steps": [Step(**step) for step in data["steps"]]})
+
+
+def read_records(path) -> list[dict]:
     """Read JSONL, skipping blank and half-written lines."""
     out = []
     try:
-        with open(path, encoding="utf-8") as fh:
+        # "replace": the last line can stop in the middle of a multi-byte character.
+        with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
                 try:
                     rec = json.loads(line)
                 except Exception:
@@ -69,38 +73,28 @@ def _joined_text(rec: dict) -> str:
 
 def clean_user_text(text: str) -> str:
     m = _QUERY_RE.search(text)
-    if m:
-        return m.group(1)
-    return _TIMESTAMP_RE.sub("", text).strip()
+    return m.group(1) if m else _TIMESTAMP_RE.sub("", text).strip()
 
 
-def clean_assistant_text(text: str) -> str:
-    return text.replace(_REDACTED, "").strip()
-
-
-def last_turn(records: list[dict]) -> Turn | None:
-    """Return the last turn in the transcript, or None if there is no user line."""
-    user_positions = [i for i, r in enumerate(records) if r.get("role") == "user"]
-    if not user_positions:
-        return None
-    start = user_positions[-1]
-    turn = Turn(
-        index=len(user_positions) - 1,
-        user_text=clean_user_text(_joined_text(records[start])),
-    )
-    for rec in records[start + 1 :]:
-        if rec.get("type") == "turn_ended":
-            turn.ended = True
+def all_turns(records: list[dict]) -> list[Turn]:
+    """Return every turn in the transcript, oldest first."""
+    turns: list[Turn] = []
+    for rec in records:
+        if rec.get("role") == "user":
+            turns.append(Turn(len(turns), clean_user_text(_joined_text(rec))))
+        elif not turns:
             continue
-        if rec.get("role") != "assistant":
-            continue
-        tool_calls = [
-            {"name": b.get("name") or "tool", "input": b.get("input")}
-            for b in _blocks(rec)
-            if b.get("type") == "tool_use"
-        ]
-        turn.steps.append(Step(text=clean_assistant_text(_joined_text(rec)), tool_calls=tool_calls))
-    return turn
+        elif rec.get("type") == "turn_ended":
+            turns[-1].ended = True
+        elif rec.get("role") == "assistant":
+            tool_calls = [
+                {"name": str(b.get("name") or "tool"), "input": b.get("input")}
+                for b in _blocks(rec)
+                if b.get("type") == "tool_use"
+            ]
+            text = _joined_text(rec).replace(_REDACTED, "").strip()
+            turns[-1].steps.append(Step(text, tool_calls))
+    return turns
 
 
 def has_turn_markers(records: list[dict]) -> bool:

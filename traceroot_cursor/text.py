@@ -8,7 +8,20 @@ from __future__ import annotations
 import hashlib
 import json
 
+# Token counts on the stop and subagentStop hooks -> span attribute. Each is a total
+# for the whole turn. input_tokens includes the cache tokens, as traceroot expects.
+TOKEN_ATTRS = {
+    "input_tokens": "llm.token_count.prompt",
+    "output_tokens": "llm.token_count.completion",
+    "cache_read_tokens": "llm.token_count.prompt_details.cache_read",
+    "cache_write_tokens": "llm.token_count.prompt_details.cache_write",
+    "reasoning_tokens": "llm.token_count.completion_details.reasoning",
+}
 TOOL_EVENTS = ("postToolUse", "postToolUseFailure")
+
+
+def event_ns(event: dict) -> int:
+    return int(event.get("ts_ns") or 0)
 
 
 def middle_truncate(s, max_chars: int) -> str:

@@ -45,15 +45,16 @@ class _Collect(SpanProcessor):
     def __init__(self, git: tuple):
         self.spans: list[ReadableSpan] = []
         self._git = git
-        self._paths: dict[str, tuple[list, list]] = {}
+        self._paths: dict[int, tuple[list, list]] = {}
 
     def on_start(self, span, parent_context=None) -> None:
-        parent = span.parent
-        pid = format(parent.span_id, "016x") if parent and parent.is_valid else None
-        ppath, pids = self._paths.get(pid, ([], [])) if pid else ([], [])
-        path = ppath + [span.name]
-        ids = pids + [pid] if pid else []
-        self._paths[format(span.context.span_id, "016x")] = (path, ids)
+        path, ids = [], []
+        if span.parent:
+            pid = span.parent.span_id
+            path, ids = self._paths.get(pid, ([], []))
+            ids = ids + [format(pid, "016x")]
+        path = path + [span.name]
+        self._paths[span.context.span_id] = (path, ids)
         span.set_attribute(SPAN_PATH, path)
         span.set_attribute(SPAN_IDS_PATH, ids)
         repo, ref = self._git

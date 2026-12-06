@@ -1,3 +1,6 @@
+import time
+from types import SimpleNamespace
+
 import pytest
 from opentelemetry.sdk.trace.export import SpanExportResult
 
@@ -55,3 +58,18 @@ def exporter(monkeypatch):
     monkeypatch.setattr(emit, "_exporter", exp.build)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("o/r", "abc"))
     return exp
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Every hook gets a ts_ns 1 ms after the last one, so event order is known."""
+    now = [time.time_ns()]
+
+    def tick():
+        now[0] += 1_000_000
+        return now[0]
+
+    monkeypatch.setattr(
+        emit, "time", SimpleNamespace(time_ns=tick, monotonic=time.monotonic, sleep=time.sleep)
+    )
+    return now

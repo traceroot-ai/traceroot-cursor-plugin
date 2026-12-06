@@ -1,4 +1,5 @@
 import re
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -9,6 +10,12 @@ from traceroot_cursor import emit, state
 
 OLD_SHA = "1" * 40
 NEW_SHA = "2" * 40
+
+
+@pytest.fixture(autouse=True)
+def no_git_env(monkeypatch):
+    for name in ("TRACEROOT_GIT_REPO", "TRACEROOT_GIT_REF", "GITHUB_REPOSITORY", "GITHUB_SHA"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -26,8 +33,6 @@ def fake_traceroot(monkeypatch):
     pkg.git_context = mod
     monkeypatch.setitem(sys.modules, "traceroot", pkg)
     monkeypatch.setitem(sys.modules, "traceroot.git_context", mod)
-    for name in ("TRACEROOT_GIT_REPO", "TRACEROOT_GIT_REF", "GITHUB_REPOSITORY", "GITHUB_SHA"):
-        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -44,8 +49,6 @@ def test_git_env_used_without_checkout(isolated, monkeypatch):
     """A workspace with no .git still gets the repo and ref the user set."""
     monkeypatch.setenv("TRACEROOT_GIT_REPO", "acme/app")
     monkeypatch.setenv("TRACEROOT_GIT_REF", "deadbeef")
-    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
-    monkeypatch.delenv("GITHUB_SHA", raising=False)
 
     git = emit._resolve_git({"workspace_roots": [str(isolated)]}, state.ConversationState())
 
@@ -53,8 +56,6 @@ def test_git_env_used_without_checkout(isolated, monkeypatch):
 
 
 def test_ci_git_env_used_without_checkout(isolated, monkeypatch):
-    monkeypatch.delenv("TRACEROOT_GIT_REPO", raising=False)
-    monkeypatch.delenv("TRACEROOT_GIT_REF", raising=False)
     monkeypatch.setenv("GITHUB_REPOSITORY", "acme/ci")
     monkeypatch.setenv("GITHUB_SHA", "cafef00d")
 
@@ -81,29 +82,31 @@ def test_git_ref_read_when_only_repo_known(fake_traceroot, checkout):
     assert git == ("acme/app", NEW_SHA)
 
 
-def test_resolve_git_with_real_traceroot(tmp_path, monkeypatch):
-    """Runs the installed traceroot, so a renamed helper fails here instead of dropping git info."""
-    import subprocess
+def git(cwd, *args):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
 
-    monkeypatch.delenv("TRACEROOT_GIT_REPO", raising=False)
-    monkeypatch.delenv("TRACEROOT_GIT_REF", raising=False)
-    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
-    monkeypatch.delenv("GITHUB_SHA", raising=False)
 
-    def git(*args):
-        return subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
-            cwd=tmp_path,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
+@pytest.mark.parametrize("workspace", ["repo", "repo/backend", "worktree"])
+def test_resolve_git_with_real_traceroot(tmp_path, workspace):
+    """Runs the installed traceroot, so a renamed helper fails here instead of dropping git info.
 
-    git("init", "-q")
-    git("remote", "add", "origin", "https://github.com/acme/widgets.git")
-    git("commit", "-q", "--allow-empty", "-m", "init")
-    sha = git("rev-parse", "HEAD")
+    It reads only <workspace>/.git, so a subfolder and a worktree need git itself.
+    """
+    root = tmp_path / "repo"
+    (root / "backend").mkdir(parents=True)
+    git(root, "init", "-q")
+    git(root, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    git(root, "commit", "-q", "--allow-empty", "-m", "init")
+    git(root, "worktree", "add", "-q", "--detach", str(tmp_path / "worktree"))
+    sha = git(root, "rev-parse", "HEAD")
 
-    repo, ref = emit._resolve_git({"workspace_roots": [str(tmp_path)]}, state.ConversationState())
+    payload = {"workspace_roots": [str(tmp_path / workspace)]}
+    repo, ref = emit._resolve_git(payload, state.ConversationState())
 
     assert (repo, ref) == ("acme/widgets", sha)

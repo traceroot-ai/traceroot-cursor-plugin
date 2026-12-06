@@ -5,7 +5,6 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from opentelemetry.sdk.trace.export import SpanExportResult
@@ -25,71 +24,35 @@ def _setup(isolated, exporter):
     return None
 
 
-@pytest.fixture
-def clock(monkeypatch):
-    """Every hook gets a ts_ns 1 ms after the last one, so event order is known."""
-    now = [time.time_ns()]
-
-    def tick():
-        now[0] += 1_000_000
-        return now[0]
-
-    monkeypatch.setattr(
-        emit, "time", SimpleNamespace(time_ns=tick, monotonic=time.monotonic, sleep=time.sleep)
-    )
-    return now
+def hook(name, gid, **fields):
+    return {"hook_event_name": name, "conversation_id": CID, "generation_id": gid, **fields}
 
 
 def prompt(gid, text="Run it and list the folder."):
-    return {
-        "hook_event_name": "beforeSubmitPrompt",
-        "conversation_id": CID,
-        "generation_id": gid,
-        "prompt": text,
-    }
+    return hook("beforeSubmitPrompt", gid, prompt=text)
+
+
+def tool(gid, name, tool_input, use_id, duration, event="postToolUse", **result):
+    fields = {"tool_name": name, "tool_input": tool_input, "tool_use_id": use_id}
+    return hook(event, gid, **fields, duration=duration, **result)
 
 
 def shell(gid, event="postToolUse", output="hello"):
-    payload = {
-        "hook_event_name": event,
-        "conversation_id": CID,
-        "generation_id": gid,
-        "tool_name": "Shell",
-        "tool_input": {"command": "python main.py"},
-        "tool_use_id": "t1",
-        "duration": 50,
-    }
-    if event == "postToolUseFailure":
-        payload["error_message"] = output
-    else:
-        payload["tool_output"] = output
-    return payload
+    result = "error_message" if event == "postToolUseFailure" else "tool_output"
+    command = {"command": "python main.py"}
+    return tool(gid, "Shell", command, "t1", 50, event=event, **{result: output})
 
 
 def glob(gid):
-    return {
-        "hook_event_name": "postToolUse",
-        "conversation_id": CID,
-        "generation_id": gid,
-        "tool_name": "Glob",
-        "tool_input": {"glob_pattern": "*"},
-        "tool_output": "main.py",
-        "tool_use_id": "t2",
-        "duration": 20,
-    }
+    return tool(gid, "Glob", {"glob_pattern": "*"}, "t2", 20, tool_output="main.py")
 
 
 def final(gid, text=FINAL_TEXT):
-    return {
-        "hook_event_name": "afterAgentResponse",
-        "conversation_id": CID,
-        "generation_id": gid,
-        "text": text,
-    }
+    return hook("afterAgentResponse", gid, text=text)
 
 
 def stop(gid, **extra):
-    return {"hook_event_name": "stop", "conversation_id": CID, "generation_id": gid, **extra}
+    return hook("stop", gid, **extra)
 
 
 def record_turn(gid="g2", shell_event="postToolUse"):
@@ -142,11 +105,6 @@ def test_full_turn_tool_spans_nest_under_first_llm_span(exporter, sent):
 
 def test_full_turn_llm_spans_use_model_name(exporter, sent):
     assert {s.name for s in by_kind(exporter, "LLM")} == {"gpt-5"}
-
-
-def test_no_span_has_token_count_attribute(sent):
-    for s in sent:
-        assert not any("token_count" in key for key in s.attributes)
 
 
 def test_no_span_ends_before_it_starts_and_children_fit_in_root(exporter, sent):
@@ -501,31 +459,18 @@ def test_patch_text_input_sent_as_is(exporter, clock, isolated):
     done = {"role": "assistant", "message": {"content": [{"type": "text", "text": "Patched."}]}}
     path = write_lines(isolated / "patch.jsonl", [json.dumps(r) for r in (user, step, done)])
     emit.dispatch(prompt("g2"))
-    emit.dispatch(
-        {
-            "hook_event_name": "postToolUse",
-            "conversation_id": CID,
-            "generation_id": "g2",
-            "tool_name": "ApplyPatch",
-            "tool_input": patch,
-            "tool_output": "Applied.",
-            "tool_use_id": "t9",
-            "duration": 10,
-        }
-    )
+    emit.dispatch(tool("g2", "ApplyPatch", patch, "t9", 10, tool_output="Applied."))
     emit.dispatch(final("g2", "Patched."))
 
     emit.dispatch(stop("g2", transcript_path=str(path), status="completed"))
 
-    tool = by_kind(exporter, "TOOL")[0]
-    assert (tool.attributes["input.value"], tool.attributes["output.value"]) == (patch, "Applied.")
+    span = by_kind(exporter, "TOOL")[0]
+    assert (span.attributes["input.value"], span.attributes["output.value"]) == (patch, "Applied.")
 
 
 def test_unknown_hook_records_nothing(exporter, clock):
-    """subagentStop is documented but not traced yet; it must not touch saved events."""
-    reply = emit.dispatch(
-        {"hook_event_name": "subagentStop", "conversation_id": CID, "generation_id": "g2"}
-    )
+    """A Cursor hook the plugin does not handle must not touch saved events."""
+    reply = emit.dispatch(hook("sessionStart", "g2"))
 
     assert (reply, state.read_events(CID)) == ({}, [])
 
@@ -866,7 +811,10 @@ def test_fallback_marker_moves_to_user_line_count(exporter, clock, isolated):
 
 
 def test_rewritten_transcript_turn_sent_from_transcript(exporter, clock, isolated):
-    """Cursor rewrote the transcript shorter: the turn still comes from it and the marker follows."""
+    """Cursor rewrote the transcript shorter: the turn still comes from it and the marker follows.
+
+    If the marker did not go down, every later turn would look sent.
+    """
     state.save_state(CID, state.ConversationState(last_turn_index=9, last_turn_count=10))
     path = transcript(
         isolated / "t.jsonl",
@@ -881,22 +829,6 @@ def test_rewritten_transcript_turn_sent_from_transcript(exporter, clock, isolate
 
     # Built from events alone the LLM step would hold the response event's text instead.
     assert llm_outputs(exporter) == ["from transcript"]
-
-
-def test_rewritten_transcript_resets_marker(exporter, clock, isolated):
-    """After a rewrite the marker must go down, or every later turn would look sent."""
-    state.save_state(CID, state.ConversationState(last_turn_index=9, last_turn_count=10))
-    path = transcript(
-        isolated / "t.jsonl",
-        ("one", "a1", True),
-        ("two", "a2", True),
-        ("three", "a3", True),
-        ("Run it and list the folder.", "from transcript", True),
-    )
-    record_turn("g2")
-
-    emit.dispatch(stop("g2", transcript_path=str(path), status="completed", model="gpt-5"))
-
     assert state.load_state(CID).last_turn_index == 3
 
 
@@ -1163,3 +1095,237 @@ def test_git_lookup_runs_outside_conversation_lock(exporter, clock, monkeypatch)
     emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
 
     assert acquired == [True]
+
+
+# ---------------------------------------------------------------------------
+# Regressions: queued and edited messages, cut inputs, early answer, closed chats
+# ---------------------------------------------------------------------------
+
+
+def two_step_transcript(path, *turns):
+    """Write turns of (prompt, answer) with two model steps; an answer of None has no reply yet."""
+    lines = []
+    for text, answer in turns:
+        lines.append({"role": "user", "message": {"content": text}})
+        if answer is not None:
+            replies = [{"role": "assistant", "message": {"content": t}} for t in ("hm", answer)]
+            lines += [*replies, {"type": "turn_ended", "status": "success"}]
+    return str(write_lines(path, [json.dumps(ln) for ln in lines]))
+
+
+def steps_per_turn(exp):
+    return [(r.attributes["input.value"], len(trace_llms(exp, r))) for r in by_kind(exp, "AGENT")]
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_queued_next_message_keeps_both_turns_whole(exporter, clock, isolated, answered):
+    """The next message is on disk before this stop ends; an aborted turn has no answer event."""
+    path = two_step_transcript(isolated / "t.jsonl", ("one", "a1"), ("two", None))
+    emit.dispatch(prompt("g1", "one"))
+    if answered:
+        emit.dispatch(final("g1", "a1"))
+    emit.dispatch(prompt("g2", "two"))
+    emit.dispatch(stop("g1", transcript_path=path))
+    two_step_transcript(isolated / "t.jsonl", ("one", "a1"), ("two", "a2"))
+    emit.dispatch(final("g2", "a2"))
+
+    emit.dispatch(stop("g2", transcript_path=path))
+
+    assert steps_per_turn(exporter) == [("one", 2), ("two", 2)]
+
+
+def test_old_turn_with_same_prompt_not_taken_for_this_one(exporter, clock, isolated):
+    """Plugin installed mid-chat, slow transcript: an old "continue" is not this "continue"."""
+    path = two_step_transcript(isolated / "t.jsonl", ("continue", "old"), ("other", "a2"))
+    emit.dispatch(prompt("g3", "continue"))
+    emit.dispatch(final("g3", "new"))
+
+    emit.dispatch(stop("g3", transcript_path=path))
+
+    assert llm_outputs(exporter) == ["new"]
+
+
+def test_edited_last_message_sent_from_transcript(exporter, clock, isolated):
+    """Resending an edited message keeps the same index and line count."""
+    for gid, text in (("g1", "one"), ("g2", "one edited")):
+        path = two_step_transcript(isolated / "t.jsonl", (text, "done"))
+        emit.dispatch(prompt(gid, text))
+        emit.dispatch(final(gid, "done"))
+        emit.dispatch(stop(gid, transcript_path=path))
+
+    assert steps_per_turn(exporter) == [("one", 2), ("one edited", 2)]
+
+
+def test_large_tool_input_pairs_without_transcript(exporter, clock, isolated, monkeypatch):
+    """A turn built from events holds the cut input, which the full input's hash never matches."""
+    monkeypatch.setenv("TRACEROOT_PLUGIN_MAX_CHARS", "60")
+    two_big_shells(isolated)
+
+    emit.dispatch(stop("g2", status="completed"))
+
+    outputs = {
+        "a" if "aaa" in s.attributes["input.value"] else "b": s.attributes["output.value"]
+        for s in by_kind(exporter, "TOOL")
+    }
+    assert outputs == {"a": "out a", "b": "out b"}
+
+
+def test_answer_recorded_before_tools_gives_no_negative_span(exporter, clock):
+    emit.dispatch(prompt("g2"))
+    emit.dispatch(final("g2", "working on it"))
+    emit.dispatch(shell("g2"))
+    emit.dispatch(glob("g2"))
+
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="aborted"))
+
+    sent = exporter.get_finished_spans()
+    assert len(sent) == 5
+    assert all(s.end_time >= s.start_time for s in sent)
+
+
+def test_closed_chat_events_dropped_by_stop_elsewhere(exporter, clock):
+    """A chat closed mid-turn gets no stop of its own, so another chat's stop cleans up."""
+    old = {"event": "beforeSubmitPrompt", "ts_ns": clock[0] - state.EVENT_TTL_NS, "prompt": "x"}
+    fresh = {**old, "ts_ns": clock[0]}
+    state.append_event("closed", old)
+    state.append_event("closed", fresh)
+
+    events_turn("g1", "elsewhere")
+
+    assert state.read_events("closed") == [fresh]
+
+
+# ---------------------------------------------------------------------------
+# Token counts: Cursor gives one total per turn, on the stop hook
+# ---------------------------------------------------------------------------
+
+COUNTS = {
+    "input_tokens": 1200,
+    "output_tokens": 80,
+    "cache_read_tokens": 900,
+    "cache_write_tokens": 40,
+    "reasoning_tokens": 25,
+}
+ZEROS = {"llm.token_count.prompt": 0, "llm.token_count.completion": 0}
+TOTALS = {
+    "llm.token_count.prompt": 1200,
+    "llm.token_count.completion": 80,
+    "llm.token_count.prompt_details.cache_read": 900,
+    "llm.token_count.prompt_details.cache_write": 40,
+    "llm.token_count.completion_details.reasoning": 25,
+    "cursor.usage.scope": "turn",
+}
+
+
+def usage(batch):
+    """(span kind, its token attributes) for every span, in start order."""
+    return [
+        (
+            kind(s),
+            {k: v for k, v in s.attributes.items() if "token_count" in k or "usage" in k},
+        )
+        for s in sorted(batch, key=lambda s: (s.start_time, kind(s)))
+    ]
+
+
+def llm_usage(batch):
+    return [attrs for k, attrs in usage(batch) if k == "LLM"]
+
+
+def stop_with(**counts):
+    record_turn()
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), model="gpt-5", **counts))
+
+
+def test_turn_totals_sit_on_last_llm_span(exporter, clock):
+    """The other LLM span needs real zeros, or traceroot guesses tokens for it on top."""
+    stop_with(**COUNTS)
+
+    assert llm_usage(exporter.get_finished_spans()) == [ZEROS, TOTALS]
+
+
+def test_only_llm_spans_carry_tokens(exporter, clock):
+    """traceroot sums every span, so a total on the turn span too would count twice."""
+    stop_with(**COUNTS)
+
+    others = [u for u in usage(exporter.get_finished_spans()) if u[0] != "LLM"]
+    assert sorted(others, key=repr) == [("AGENT", {}), ("TOOL", {}), ("TOOL", {})]
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        {},
+        {"input_tokens": 0, "output_tokens": 0},
+        {"input_tokens": None, "output_tokens": None},
+        {"input_tokens": "1200", "output_tokens": "80"},
+        {"input_tokens": True, "output_tokens": True},
+        {"input_tokens": -5, "output_tokens": -1},
+        {"cache_read_tokens": 900},
+    ],
+    ids=["missing", "zero", "null", "text", "bool", "negative", "cache-only"],
+)
+def test_no_usable_counts_sends_no_tokens(exporter, clock, counts):
+    """Cursor leaves counts out of a cancelled turn. Zeros there would look like a free call."""
+    stop_with(**counts)
+
+    assert llm_usage(exporter.get_finished_spans()) == [{}, {}]
+
+
+def test_bad_count_is_left_out(exporter, clock):
+    """One odd field must not cost the turn its good counts."""
+    stop_with(input_tokens=1200, output_tokens=80, cache_read_tokens="900", cache_write_tokens=0)
+
+    assert llm_usage(exporter.get_finished_spans())[-1] == {
+        "llm.token_count.prompt": 1200,
+        "llm.token_count.completion": 80,
+        "cursor.usage.scope": "turn",
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [("input_tokens", (1200, 0)), ("output_tokens", (0, 80))],
+    ids=["input-only", "output-only"],
+)
+def test_one_sided_count_is_sent(exporter, clock, field, expected):
+    """A turn stopped before the first output token still used its input."""
+    stop_with(**{field: COUNTS[field]})
+
+    last = llm_usage(exporter.get_finished_spans())[-1]
+    assert (last["llm.token_count.prompt"], last["llm.token_count.completion"]) == expected
+
+
+def test_turn_from_events_carries_totals(exporter, clock):
+    """With transcripts off the turn has one LLM span, which is also the last."""
+    record_turn("g1")
+    emit.dispatch(stop("g1", **COUNTS))
+
+    assert llm_usage(exporter.get_finished_spans()) == [TOTALS]
+
+
+def test_resend_keeps_token_counts(exporter, clock):
+    """The counts come only once, on stop, so a failed send must store them."""
+    exporter.answer = SpanExportResult.FAILURE
+    stop_with(**COUNTS)
+    exporter.answer = SpanExportResult.SUCCESS
+
+    emit.dispatch({"hook_event_name": "stop", "conversation_id": "other"})
+
+    assert llm_usage(exporter.get_finished_spans()) == [ZEROS, TOTALS]
+
+
+def test_old_pending_turn_without_usage_still_sends(exporter, clock):
+    """Turns stored before token counts existed have no usage in their record."""
+    exporter.answer = SpanExportResult.FAILURE
+    stop_with(**COUNTS)
+    exporter.answer = SpanExportResult.SUCCESS
+    (rec,) = state.list_pending()
+    del rec["usage"]
+    with state.conversation_lock(CID):
+        state.drop_pending(CID, rec["key"])
+        state.save_pending(CID, rec["key"], rec)
+
+    emit.dispatch({"hook_event_name": "stop", "conversation_id": "other"})
+
+    assert llm_usage(exporter.get_finished_spans()) == [{}, {}]

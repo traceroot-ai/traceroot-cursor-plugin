@@ -6,28 +6,32 @@ traceroot observability plugin for Cursor. Every Cursor agent turn shows up in t
 AGENT  Cursor Turn          prompt in, final answer out
 ├─ LLM   <model>            one per model step
 │   ├─ TOOL  Shell          tool input, output, error
-│   └─ TOOL  Read
+│   └─ TOOL  Task
+│       └─ AGENT  Cursor Subagent    its own LLM and TOOL spans
 └─ LLM   <model>
 ```
 
 ## How it works
 
-Cursor runs `hooks/traceroot_hook.py` on five hook events:
+Cursor runs `hooks/traceroot_hook.py` on six hook events:
 
 | Hook | What the plugin does |
 |---|---|
 | `beforeSubmitPrompt` | Saves the turn start time |
 | `postToolUse`, `postToolUseFailure` | Saves the tool output, duration and error |
 | `afterAgentResponse` | Saves the final answer text |
+| `subagentStop` | Saves the subagent's end time, status and summary |
 | `stop` | Reads the transcript, joins in the saved events, sends one trace |
 
-Cursor's transcript lists the prompt, the model's text and its tool calls. It has no tool results, timestamps, or token counts. The recording hooks fill in results and timing. Saved events live in `~/.cursor/state/traceroot/<conversation_id>/` until `stop` sends them.
+Cursor's transcript lists the prompt, the model's text and its tool calls. It has no tool results, timestamps, or token counts. The recording hooks fill in results and timing, and `stop` brings the token counts. Saved events live in `~/.cursor/state/traceroot/<conversation_id>/` until `stop` sends them.
+
+A subagent has its own transcript, in `<conversation_id>/subagents/`. At `stop`, the plugin finds it by the `Task` call's prompt and puts its steps under that call, in the same trace. Subagents of subagents nest the same way, up to 5 levels deep and 50 per turn. A subagent the plugin cannot find or read is left out, and the rest of the turn is still sent.
 
 Cursor can fire `stop` before the transcript has this turn's lines. The plugin waits up to 2 seconds until the transcript's last turn has this turn's prompt and is finished. If the prompt never shows up, it builds the trace from the saved hook events instead, so it never sends the previous turn by mistake.
 
 A turn counts as sent only when traceroot accepts it. If the send fails (offline, server error, timeout), the turn stays in `pending/` and the next `stop` in any conversation sends it again, for up to 24 hours. A resend reuses the same span ids, so traceroot keeps one copy. Tracing never blocks Cursor: every error is swallowed and the hook always exits 0.
 
-Cursor does not expose token usage to hooks, so LLM spans carry no token counts or cost.
+Cursor counts tokens per turn, not per model step. The turn's totals go on its last LLM span, and the other LLM spans of that turn carry 0, so the trace total is right. A subagent's totals go on its own last LLM span. Cursor leaves the counts out of some turns, such as cancelled ones, and does not always send them for subagents. Those LLM spans carry no counts, and traceroot estimates them from the text. traceroot works out the cost from the model name.
 
 ## Install
 
@@ -72,5 +76,6 @@ echo '{"hook_event_name":"stop","conversation_id":"c1","generation_id":"g1","tra
 
 ## Not covered yet
 
-- Subagents (`subagentStart` / `subagentStop`) are not traced as nested spans.
-- Token counts and cost, until Cursor exposes usage to hooks.
+- A background subagent that is still running at `stop` shows only the steps it had taken by then.
+- Subagent steps when Cursor writes no transcript. The `Task` call itself still shows.
+- Token counts for each model step. Cursor gives hooks only the turn's total.
