@@ -13,12 +13,13 @@ AGENT  Cursor Turn          prompt in, final answer out
 
 ## How it works
 
-Cursor runs `hooks/traceroot_hook.py` on six hook events:
+Cursor runs `hooks/traceroot_hook.py` on seven hook events:
 
 | Hook | What the plugin does |
 |---|---|
 | `beforeSubmitPrompt` | Saves the turn start time |
 | `postToolUse`, `postToolUseFailure` | Saves the tool output, duration and error |
+| `afterAgentThought` | Saves the model's thinking text and duration |
 | `afterAgentResponse` | Saves the final answer text |
 | `subagentStop` | Saves the subagent's end time, status and summary |
 | `stop` | Reads the transcript, joins in the saved events, sends one trace |
@@ -31,11 +32,11 @@ Cursor can fire `stop` before the transcript has this turn's lines. The plugin w
 
 A turn counts as sent only when traceroot accepts it. If the send fails (offline, server error, timeout), the turn stays in `pending/` and the next `stop` in any conversation sends it again, for up to 24 hours. A resend reuses the same span ids, so traceroot keeps one copy. Tracing never blocks Cursor: every error is swallowed and the hook always exits 0.
 
-If Cursor misses a stop, a background worker or the next stop in any chat can recover the turn. Recovery starts when the original chat has a newer prompt, or when the transcript shows the turn ended and has been quiet for a minute. Recovered turns use the saved hook data and matching transcript. Usage-limit errors show as errors and user cancellations show as aborted. The server estimates token counts for recovered turns. Recovery uses the same pending queue and deduplicates late stops.
+If Cursor misses a stop, a background worker or the next stop in any chat can recover the turn. Recovery starts when a newer turn in the same chat has started working, or when the transcript shows the turn ended. Both need a quiet minute first, so a late stop can still bring its token counts. Recovered turns use the saved hook data and matching transcript. Usage-limit errors show as errors and user cancellations show as aborted. The server estimates token counts for recovered turns. Recovery uses the same pending queue and deduplicates late stops.
 
 Cursor thinking text and duration appear in the matching model span’s metadata when Cursor sends them. Thinking text uses the same truncation as other trace text.
 
-Recording hooks and a stop that leaves pending work can start a detached worker. It checks for missed turns and retries queued uploads for about two minutes, with up to 15 seconds between checks. Later hooks can pick up work left in the queue.
+Recording hooks and a stop that leaves pending work can start a detached worker. It checks for missed turns and retries queued uploads for about two minutes, with up to 15 seconds between checks. If a missed turn is still in its quiet minute by then, a fresh worker takes over. Later hooks can pick up work left in the queue.
 
 Cursor counts tokens per turn, not per model step. The turn's totals go on its last LLM span, and the other LLM spans of that turn carry 0, so the trace total is right. A subagent's totals go on its own last LLM span. Cursor leaves the counts out of some turns, such as cancelled ones, and does not always send them for subagents. Those LLM spans carry no counts, and traceroot estimates them from the text. traceroot works out the cost from the model name.
 

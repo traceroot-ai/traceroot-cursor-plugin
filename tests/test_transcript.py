@@ -1,3 +1,5 @@
+import json
+import random
 from pathlib import Path
 
 import pytest
@@ -88,3 +90,34 @@ def test_wrapped_tool_call(args, expected):
     ]
 
     assert transcript.all_turns(records)[0].steps[0].tool_calls == [expected]
+
+
+def _random_value(rng, depth=0):
+    """JSON built from the keys and values the parser looks for, in any wrong place."""
+    words = ["user", "assistant", "text", "tool_use", "turn_ended", "error", "CallDynamicTool", ""]
+    keys = ["role", "type", "message", "content", "text", "name", "input", "status", "error"]
+    keys += ["toolName", "arguments"]
+    pick = rng.randrange(8 if depth < 5 else 5)
+    if pick >= 6:
+        return {k: _random_value(rng, depth + 1) for k in rng.sample(keys, rng.randrange(6))}
+    if pick == 5:
+        return [_random_value(rng, depth + 1) for _ in range(rng.randrange(4))]
+    return [None, True, rng.randrange(-5, 5), rng.random(), rng.choice(words)][pick]
+
+
+def test_random_lines_never_raise(tmp_path):
+    rng = random.Random(0)
+    path = tmp_path / "t.jsonl"
+    for _ in range(300):
+        lines = []
+        for _ in range(10):
+            rec = {
+                "role": rng.choice(["user", "assistant"]),
+                "message": {"content": _random_value(rng)},
+            }
+            block = {"type": rng.choice(["text", "tool_use"]), "text": _random_value(rng)}
+            block.update(name=_random_value(rng), input=_random_value(rng))
+            lines += [rec, {**rec, "message": {"content": [block]}}, _random_value(rng)]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        turns = transcript.all_turns(transcript.read_records(path))
+        assert [t.index for t in turns] == list(range(len(turns)))

@@ -1,8 +1,8 @@
 """Hook dispatch.
 
 Recording hooks (fast, no traceroot import):
-  beforeSubmitPrompt, postToolUse, postToolUseFailure, afterAgentResponse,
-  subagentStop
+  beforeSubmitPrompt, postToolUse, postToolUseFailure, afterAgentThought,
+  afterAgentResponse, subagentStop
   -> append one event to the conversation's events.jsonl
 
 stop hook:
@@ -280,13 +280,14 @@ def run_recovery() -> None:
             current = load_config()
             if not current.enabled or _dest(current) != dest:
                 return
-            _recover_lost(current, "", 0, time.time_ns(), deadline - (_SEND_TIMEOUT_S + 1))
+            _recover_lost(current, time.time_ns(), deadline - (_SEND_TIMEOUT_S + 1))
             _send_pending(current, None, deadline)
             time.sleep(min(delay, max(0, deadline - time.monotonic())))
             delay = min(delay * 2, _WORKER_MAX_DELAY_S)
-    # A parent can stop near the end of this worker's lifetime. Give its deferred
-    # trace a fresh worker, without restarting the clock for ordinary failures.
-    if any(
+        unfinished = _recover_lost(current, time.time_ns(), time.monotonic() + _SEND_TIMEOUT_S)
+    # A parent can stop, or a turn can lose its stop, near the end of this worker's
+    # lifetime. Give it a fresh worker, without restarting the clock for ordinary failures.
+    if unfinished or any(
         rec.get("subagent_wait", {}).get("until", 0) >= time.time_ns() - _SUBAGENT_WAIT_NS
         for rec in _pending_for(dest)
     ):
@@ -560,7 +561,7 @@ def _finish_subagents(rec: dict) -> bool:
             and rec["stop_ns"] < event_ns(e) <= wait["until"]
             and e.get("generation_id") in (None, wait["generation_id"])
         ]
-    used, waiting = attach_subagents(turn, rec["events"] + late, wait["path"], now)
+    used, waiting = _attach_settled_subagents(turn, rec["events"] + late, wait["path"], now)
     if waiting and now < wait["until"]:
         return False
     rec["turn"] = asdict(turn)
@@ -620,13 +621,21 @@ def _send_pending(cfg, first: dict | None, deadline: float) -> None:
             return  # likely offline; the next stop tries again
 
 
+def _line_key(turn: _t.Turn) -> str:
+    text = turn.user_text.encode(errors="surrogatepass")
+    return f"turn-{turn.index}-{hashlib.sha256(text).hexdigest()[:8]}"
+
+
 def _turn_key(gid, turn: _t.Turn, start_ns: int) -> str:
     if gid:
         return gid
-    if turn.index < 0:
-        return f"events-{start_ns}"
-    text = turn.user_text.encode(errors="surrogatepass")
-    return f"turn-{turn.index}-{hashlib.sha256(text).hexdigest()[:8]}"
+    return f"events-{start_ns}" if turn.index < 0 else _line_key(turn)
+
+
+def _claim(st, settled: _t.Turn | None) -> None:
+    """Remember which transcript turn was used, so no other turn gets its steps."""
+    if settled:
+        st.claimed_turns = (st.claimed_turns + [_line_key(settled)])[-500:]
 
 
 def _queue_turn(cfg, cid, key, turn, events, payload, stop_ns, git, subagent_wait=None) -> dict:
@@ -666,17 +675,37 @@ def _attach_settled_subagents(turn, events, path, stop_ns, *, recovering=False):
     return {}, False
 
 
-def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, current_start: int) -> None:
+def _signs_of_work(events: list[dict], starts: list[dict]) -> list[tuple[int, int]]:
+    """(prompt time, event time) of every event that shows its turn was running.
+
+    A prompt alone is no proof: it can wait in line while the turn before it works.
+    """
+    by_gid = {e["generation_id"]: event_ns(e) for e in starts if e.get("generation_id")}
+    out = []
+    for e in events:
+        if e.get("event") in ("beforeSubmitPrompt", "subagentStop"):
+            continue
+        at, gid = event_ns(e), e.get("generation_id")
+        begun = max((event_ns(s) for s in starts if event_ns(s) <= at), default=0)
+        out.append((by_gid.get(gid, 0) if gid else begun, at))
+    return out
+
+
+def _recover_chat(cfg, cid: str, now_ns: int, deadline: float) -> bool:
+    """Queue this chat's lost turns. True if one was queued or is still in its quiet minute."""
+    unfinished = False
     with _state.conversation_lock(cid):
         events = sorted(_state.drop_stale(_state.read_events(cid)), key=event_ns)
         st = _state.load_state(cid)
     starts = [e for e in events if e.get("event") == "beforeSubmitPrompt"]
-    # A normal stop can already have consumed the newer prompt in this chat.
+    work = _signs_of_work(events, starts)
     for start, following in zip(starts, starts[1:] + [None]):
         if time.monotonic() >= deadline:
-            return
+            return unfinished
         start_ns = event_ns(start)
-        next_ns = event_ns(following) if following else now_ns
+        # A stop can already have taken the newer turn's events.
+        taken_ns = st.newest_start_ns if st.newest_start_ns > start_ns else None
+        next_ns = event_ns(following) if following else taken_ns or now_ns
         gid = start.get("generation_id")
         mine = [
             e
@@ -695,9 +724,13 @@ def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, current_start: in
             projects = _state.STATE_ROOT.parent.parent / "projects"
             path = next(projects.glob(f"*/agent-transcripts/{cid}/{cid}.jsonl"), None)
 
-        superseded = following is not None or start_ns < current_start
+        newer = [at for begun, at in work if begun > start_ns]
+        if taken_ns:
+            newer.append(taken_ns)
+        superseded = bool(newer)
         modified = 0
         settled = None
+        ended = False
         if path:
             try:
                 modified = path.stat().st_mtime_ns
@@ -711,23 +744,32 @@ def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, current_start: in
                 t
                 for t in turns
                 if (superseded or t.index > st.last_turn_index)
+                and _line_key(t) not in st.claimed_turns
                 and _matches(_prompt_head(t.user_text), _prompt_head(head), cut)
             ]
-            if modified >= start_ns and len(matches) == 1:
-                settled = matches[0]
+            if modified >= start_ns and matches:
+                # The same prompt sent twice: no telling which is which. A resend can also
+                # replace the first one's line, so one match is not proof either.
+                resent = sum(s.get("prompt") == start.get("prompt") for s in starts) > 1
+                settled = matches[0] if len(matches) == 1 and not resent else None
+                ended = all(t.ended for t in matches)
 
-        if not superseded and (
-            not settled
-            or not settled.ended
-            or settled.index != turns[-1].index
-            or now_ns - max(modified, max(map(event_ns, mine))) < _LOST_QUIET_NS
-        ):
+        # Even a turn that is over gets a quiet minute: its stop can still be on the
+        # way, and only stop brings token counts. A newer turn keeps writing to the
+        # transcript, so the file's age says nothing once there is one.
+        last_sign = max(min(newer) if superseded else modified, *map(event_ns, mine))
+        if not (superseded or ended):
+            continue
+        if now_ns - last_sign < _LOST_QUIET_NS:
+            unfinished = True
             continue
         turn = settled or _turn_from_events(mine)
         if turn is None:
             continue
         key = _turn_key(gid, turn, start_ns)
-        stop_ns = max(max(map(event_ns, mine)), min(modified, next_ns))
+        # Once a newer turn has written to the transcript, its age is not this turn's end.
+        own_file = not superseded and modified < next_ns
+        stop_ns = max(modified if own_file else 0, *map(event_ns, mine))
         git = _resolve_git(start, _state.ConversationState())
         used, waiting = _attach_settled_subagents(settled, mine, str(path), now_ns, recovering=True)
         with _state.conversation_lock(cid):
@@ -737,6 +779,8 @@ def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, current_start: in
                 continue  # transcript changed during preparation
             if start not in current:
                 continue  # another stop already took this turn
+            if settled and _line_key(settled) in st.claimed_turns:
+                continue  # another turn took this transcript turn during preparation
             if key not in st.emitted_keys and not _state.has_pending(cid, key):
                 metadata = {
                     "model": start.get("model_id") or start.get("model"),
@@ -744,22 +788,28 @@ def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, current_start: in
                 }
                 wait = _subagent_wait(path, gid, now_ns) if waiting else None
                 _queue_turn(cfg, cid, key, turn, mine, metadata, stop_ns, git, wait)
+                unfinished = True
+                _claim(st, settled)
                 if settled and settled.index > st.last_turn_index:
                     _mark_sent(st, settled, turns, ("", False))
-                    _state.save_state(cid, st)
+            st.newest_start_ns = max(st.newest_start_ns, start_ns)
+            _state.save_state(cid, st)
             _state.write_events(cid, [e for e in current if e not in mine])
         if not waiting:
             forget_events(used)
+    return unfinished
 
 
-def _recover_lost(cfg, cid: str, current_start: int, now_ns: int, deadline: float) -> None:
+def _recover_lost(cfg, now_ns: int, deadline: float) -> bool:
+    unfinished = False
     for chat in _state.event_conversations():
         if time.monotonic() >= deadline:
-            return
+            break
         try:
-            _recover_chat(cfg, chat, now_ns, deadline, current_start if chat == cid else 0)
+            unfinished |= _recover_chat(cfg, chat, now_ns, deadline)
         except Exception as e:
             debug_log(f"stop: recovery failed for conversation={chat}: {type(e).__name__}")
+    return unfinished
 
 
 def _subagent_wait(path, gid, now_ns):
@@ -802,18 +852,20 @@ def handle_stop(payload: dict) -> None:
                 wait = _subagent_wait(tpath, gid, stop_ns) if waiting else None
                 rec = _queue_turn(cfg, cid, key, turn, mine, payload, stop_ns, git, wait)
                 st.git_repo, st.git_ref = before.git_repo, before.git_ref
+                _claim(st, settled)
                 if tpath:
                     _mark_sent(st, settled, on_disk, prompt)
-                _state.save_state(cid, st)
+        starts = [event_ns(e) for e in mine if e.get("event") == "beforeSubmitPrompt"]
+        st.newest_start_ns = max(st.newest_start_ns, *starts, 0)
+        _state.save_state(cid, st)
         _state.write_events(cid, rest)
 
     if rec and not waiting:
         forget_events(used)
-    current_start = min(
-        (event_ns(e) for e in mine if e.get("event") == "beforeSubmitPrompt"), default=0
-    )
-    _recover_lost(cfg, cid, current_start, stop_ns, deadline - (_SEND_TIMEOUT_S + 1))
+    _recover_lost(cfg, stop_ns, deadline - (_SEND_TIMEOUT_S + 1))
     _send_pending(cfg, rec, deadline)
     _state.drop_stale_everywhere()
-    if any(_pending_for(_dest(cfg))):
+    # An older turn left behind may need its quiet minute before a worker can take it.
+    left = any(e.get("event") == "beforeSubmitPrompt" for e in _state.read_events(cid))
+    if left or any(_pending_for(_dest(cfg))):
         _start_recovery(cfg)

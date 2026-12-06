@@ -64,3 +64,15 @@ def test_unmatched_shell_event_pairs_with_no_call():
     )
 
     assert spans.match_tool_events(turn, [ev]) == {}
+
+
+def test_same_input_goes_to_the_tool_with_the_same_name():
+    delete_ev = _event(1, "Delete", tool_input={"path": "a"})
+    read_ev = _event(2, "Read", tool_input={"path": "a"})
+    calls = [{"name": name, "input": {"path": "a"}} for name in ("Read", "Delete")]
+
+    assert spans.match_tool_events(_turn(*calls), [delete_ev]) == {(0, 1): delete_ev}
+    assert spans.match_tool_events(_turn(*calls), [delete_ev, read_ev]) == {
+        (0, 0): read_ev,
+        (0, 1): delete_ev,
+    }

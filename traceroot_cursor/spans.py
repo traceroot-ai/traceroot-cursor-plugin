@@ -69,7 +69,8 @@ def match_tool_events(turn, tool_events: list[dict]) -> dict:
     """Map (step_index, call_index) -> hook event.
 
     Transcript tool calls carry no id. First every call takes, in order, the
-    first unused event with the same input. Then a call still unpaired takes an
+    first unused event with the same name and input, then one with the same
+    input alone, as a hook can name a tool differently. Then a call still unpaired takes an
     event by tool name, but only when it is the one unpaired call and that is
     the one unused event with that name. If counts then line up, the rest pair
     by position. Events are sorted by end time, which is not call order for
@@ -84,10 +85,16 @@ def match_tool_events(turn, tool_events: list[dict]) -> dict:
         out[key] = unused.pop(i)
         del calls[key]
 
-    for key, c in list(calls.items()):
-        i = next((i for i, e in enumerate(unused) if _same_input(e, c.get("input"))), None)
-        if i is not None:
-            pair(key, i)
+    for any_name in (False, True):
+        for key, c in list(calls.items()):
+            same = (
+                i
+                for i, e in enumerate(unused)
+                if (any_name or e.get("tool_name") == c.get("name"))
+                and _same_input(e, c.get("input"))
+            )
+            if (i := next(same, None)) is not None:
+                pair(key, i)
 
     names = [c.get("name") for c in calls.values()]
     for key, c in list(calls.items()):
@@ -246,9 +253,10 @@ def build_turn_spans(
         }
         step_thoughts = []
         if last_step or any(tool_times):
-            while thoughts and event_ns(thoughts[0]) <= llm_end:
+            # The last step takes all that is left: a turn built from events has one step.
+            while thoughts and (last_step or event_ns(thoughts[0]) <= llm_end):
                 thought = thoughts.popleft()
-                if event_ns(thought) >= boundary:
+                if last_step or event_ns(thought) >= boundary:
                     step_thoughts.append(thought)
         if step_thoughts:
             llm_attrs["cursor.thinking"] = _span_text(

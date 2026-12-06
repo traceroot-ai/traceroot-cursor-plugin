@@ -60,6 +60,10 @@ def ask(gid, text, answer):
     emit.dispatch(final(gid, answer))
 
 
+def later(clock, seconds=61):
+    clock[0] += seconds * 10**9
+
+
 def stop(gid, **extra):
     return hook("stop", gid, **extra)
 
@@ -136,6 +140,7 @@ def test_stop_recovers_older_generation(exporter, clock):
     emit.dispatch(prompt("g1", "older question"))
     emit.dispatch(shell("g1"))
     record_turn("g2")
+    later(clock)
     emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
     assert state.read_events(CID) == []
     assert [s.attributes["input.value"] for s in by_kind(exporter, "AGENT")] == [
@@ -218,6 +223,7 @@ def test_without_generation_id_older_turn_does_not_merge_in(exporter, clock):
     emit.dispatch(prompt(None))
     emit.dispatch(glob(None))
     emit.dispatch(final(None))
+    later(clock)
     emit.dispatch(stop(None, status="completed"))
     assert [s.name for s in by_kind(exporter, "TOOL")] == ["Glob", "Shell"]
     agent = by_kind(exporter, "AGENT")[0]
@@ -1368,9 +1374,112 @@ def test_other_stop_recovers_quiet_turn(exporter, clock, isolated, marker, age, 
     assert len(exporter.attempts) == 1
 
 
+def other_stop():
+    """A stop in another chat, which also looks for lost turns in this one."""
+    emit.dispatch(stop("unrelated", conversation_id="other"))
+
+
+def test_stop_just_after_next_prompt_keeps_token_counts(exporter, clock):
+    ask("g1", "one", "answer one")
+    ask("g2", "two", "answer two")
+    later(clock, 30)
+    other_stop()
+    assert exporter.attempts == []
+    emit.dispatch(stop("g1", status="completed", input_tokens=1200, output_tokens=80))
+    (llm,) = by_kind(exporter, "LLM")
+    assert llm.attributes["llm.token_count.prompt"] == 1200
+
+
+def test_queued_prompts_do_not_end_a_running_turn(exporter, clock):
+    """Two messages wait in line while the first turn runs one long silent command."""
+    emit.dispatch(prompt("g1", "one"))
+    emit.dispatch(prompt("g2", "two"))
+    emit.dispatch(prompt("g3", "three"))
+    later(clock, 600)
+    other_stop()
+    emit.dispatch(shell("g1"))
+    later(clock, 600)
+    other_stop()
+    assert exporter.attempts == []
+    emit.dispatch(final("g1", "answer one"))
+    emit.dispatch(stop("g1", status="completed"))
+    assert root_inputs(exporter.get_finished_spans()) == ["one"]
+    assert [s.name for s in by_kind(exporter, "TOOL")] == ["Shell"]
+
+
+def test_lost_turn_found_after_newer_turn_is_gone(exporter, clock, monkeypatch):
+    """The newer turn's stop takes its own events but has no time left to recover."""
+    starts = []
+    monkeypatch.setattr(emit, "_start_recovery", starts.append)
+    emit.dispatch(prompt("g1", "one"))
+    ask("g2", "two", "answer two")
+    starts.clear()
+    with monkeypatch.context() as m:
+        m.setattr(emit, "_recover_lost", lambda *args: None)
+        emit.dispatch(stop("g2", status="completed"))
+    assert len(starts) == 1  # a worker waits out the quiet minute
+    later(clock)
+    other_stop()
+    assert root_inputs(exporter.get_finished_spans()) == ["two", "one"]
+    assert state.read_events(CID) == []
+
+
+@pytest.mark.parametrize("second", ["Question", "Another question"])
+def test_two_lost_turns_in_a_row_both_recovered(exporter, clock, isolated, second):
+    """Out of usage, the user sends again and hits the limit again. No stop for either."""
+    path = transcript(
+        isolated / "t.jsonl", ("Question", "Partial one", True), (second, "Partial two", True)
+    )
+    for gid, text in (("g1", "Question"), ("g2", second)):
+        emit.dispatch({**prompt(gid, text), "transcript_path": str(path)})
+    os.utime(path, ns=(clock[0], clock[0]))
+    later(clock)
+    other_stop()
+    assert root_inputs(exporter.get_finished_spans()) == ["Question", second]
+
+
+@pytest.mark.parametrize("newer_stopped", [True, False])
+def test_resent_prompt_keeps_lost_turn_apart(exporter, clock, isolated, newer_stopped):
+    """The resend replaced the lost run's line, so the only match is the newer run's."""
+    path = transcript(isolated / "t.jsonl", ("fix bug", "new answer", newer_stopped))
+    emit.dispatch({**prompt("g1", "fix bug"), "transcript_path": str(path)})
+    emit.dispatch(shell("g1"))
+    emit.dispatch({**prompt("g2", "fix bug"), "transcript_path": str(path)})
+    emit.dispatch(glob("g2"))
+    os.utime(path, ns=(clock[0], clock[0]))
+    if newer_stopped:
+        emit.dispatch(final("g2", "new answer"))
+        emit.dispatch(stop("g2", transcript_path=str(path), status="completed"))
+    exporter.accepted.clear()
+    later(clock, 50)
+    if not newer_stopped:
+        emit.dispatch(glob("g2"))  # still running
+    later(clock, 50)
+    other_stop()
+    assert [s.name for s in by_kind(exporter, "TOOL")] == ["Shell"]
+    assert "output.value" not in by_kind(exporter, "AGENT")[0].attributes
+
+
+def test_recovered_turn_does_not_last_until_next_prompt(exporter, clock, isolated):
+    path = transcript(isolated / "t.jsonl", ("one", "partial", True), ("two", "answer", True))
+    emit.dispatch({**prompt("g1", "one"), "transcript_path": str(path)})
+    emit.dispatch(shell("g1"))
+    later(clock, 4 * 3600)
+    emit.dispatch({**prompt("g2", "two"), "transcript_path": str(path)})
+    emit.dispatch(final("g2", "answer"))
+    os.utime(path, ns=(clock[0], clock[0]))
+    emit.dispatch(stop("g2", transcript_path=str(path), status="completed"))
+    later(clock)
+    other_stop()
+    lost = by_kind(exporter, "AGENT")[-1]
+    assert lost.attributes["output.value"] == "partial"
+    assert lost.end_time - lost.start_time < 10**9
+
+
 def test_recovered_turn_retries_with_same_ids(exporter, clock):
     emit.dispatch(prompt("lost", "First question"))
-    emit.dispatch(prompt("next", "Second question"))
+    ask("next", "Second question", "Second answer")
+    later(clock)
     exporter.answer = SpanExportResult.FAILURE
     emit.dispatch(stop("unrelated", conversation_id="other"))
     assert [r["key"] for r in state.list_pending()] == ["lost"]
@@ -1396,6 +1505,51 @@ def test_worker_checks_lost_turn_without_stop(exporter, clock, worker_clock, iso
     assert sum(worker_clock) <= 120
 
 
+@pytest.mark.parametrize("ended", [True, False])
+def test_worker_hands_over_turn_in_its_quiet_minute(
+    exporter, clock, worker_clock, isolated, monkeypatch, ended
+):
+    """The turn ends 90s into the worker's two minutes, so its quiet minute outlasts it."""
+    path = isolated / "t.jsonl"
+    emit.dispatch({**prompt("lost", "Question"), "transcript_path": str(path)})
+    starts = []
+    monkeypatch.setattr(emit, "_start_recovery", starts.append)
+    real_sleep = emit.time.sleep
+
+    def turn_ends(delay):
+        real_sleep(delay)
+        if sum(worker_clock) >= 90 and not path.exists():
+            transcript(path, ("Question", "Partial answer", ended))
+            os.utime(path, ns=(clock[0], clock[0]))
+
+    monkeypatch.setattr(emit.time, "sleep", turn_ends)
+    emit.run_recovery()
+    assert (exporter.attempts, len(starts)) == ([], int(ended))
+
+    worker_clock.clear()
+    emit.run_recovery()
+    assert root_inputs(exporter.get_finished_spans()) == (["Question"] if ended else [])
+    assert len(starts) == int(ended)  # nothing left, so no third worker
+
+
+def test_failed_subagent_refresh_does_not_block_retries(exporter, clock, monkeypatch):
+    exporter.answer = SpanExportResult.FAILURE
+    for gid in ("bad", "ok"):
+        emit.dispatch(prompt(gid, gid))
+        emit.dispatch(stop(gid))
+    rec = state.load_pending(CID, "bad")
+    rec["subagent_wait"] = emit._subagent_wait("/t.jsonl", "bad", clock[0])
+    state.replace_pending(CID, "bad", rec)
+
+    def broken(*args):
+        raise TypeError("malformed event")
+
+    monkeypatch.setattr(emit, "attach_subagents", broken)
+    exporter.answer = SpanExportResult.SUCCESS
+    other_stop()
+    assert sorted(root_inputs(exporter.get_finished_spans())) == ["bad", "ok"]
+
+
 def test_worker_retries_pending_without_stop(exporter, clock, worker_clock, monkeypatch):
     emit.dispatch(prompt("retry", "Question"))
     exporter.answer = SpanExportResult.FAILURE
@@ -1418,9 +1572,10 @@ def test_worker_retries_pending_without_stop(exporter, clock, worker_clock, monk
     ] * 3
 
 
-def test_worker_respects_active_worker(exporter, worker_clock):
+def test_worker_respects_active_worker(exporter, clock, worker_clock):
     emit.dispatch(prompt("lost", "First question"))
-    emit.dispatch(prompt("next", "Second question"))
+    ask("next", "Second question", "Second answer")
+    later(clock)
     with emit._worker_lock(config.load_config()):
         emit.run_recovery()
 
@@ -1506,3 +1661,14 @@ def test_thinking_is_bounded_in_fallback(exporter, clock, monkeypatch):
     assert thinking.startswith("abcdefghij")
     assert thinking.endswith("A second thought")
     assert "cursor.thinking.duration_ms" not in llm.attributes
+
+
+def test_fallback_turn_keeps_thinking_after_first_tool(exporter, clock):
+    emit.dispatch(prompt("g1"))
+    for text, tool_event in (("one", shell("g1")), ("two", glob("g1")), ("three", final("g1"))):
+        emit.dispatch(hook("afterAgentThought", "g1", text=text))
+        later(clock, 1)
+        emit.dispatch(tool_event)
+    emit.dispatch(stop("g1"))
+    (llm,) = by_kind(exporter, "LLM")
+    assert llm.attributes["cursor.thinking"] == "one\ntwo\nthree"

@@ -141,6 +141,17 @@ def test_unused_conversation_folder_removed(isolated):
     assert (old.exists(), (recent / "state.json").exists()) == (False, True)
 
 
+def test_unused_folder_with_half_written_files_removed(isolated):
+    folder = conversation("old")
+    for name in ("state.tmp", "events.tmp"):
+        (folder / name).write_text("{")
+    age("old", state.UNUSED_TTL_NS)
+
+    state.drop_stale_everywhere()
+
+    assert not folder.exists()
+
+
 def test_unused_folder_with_pending_file_kept_whole(isolated):
     """An unsent turn, or a file the user put there, keeps its conversation's state."""
     folder = conversation("c1")

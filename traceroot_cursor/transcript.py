@@ -66,11 +66,12 @@ def _blocks(rec: dict) -> list:
     content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
-    return [b for b in content or [] if isinstance(b, dict)]
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
 
 
 def _joined_text(blocks: list) -> str:
-    return "\n".join(b.get("text") or "" for b in blocks if b.get("type") == "text")
+    texts = (b.get("text") for b in blocks if b.get("type") == "text")
+    return "\n".join(t if isinstance(t, str) else "" for t in texts)
 
 
 def clean_user_text(text: str) -> str:

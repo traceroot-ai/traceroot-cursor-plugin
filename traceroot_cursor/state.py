@@ -52,6 +52,12 @@ class ConversationState:
     # is a new turn: the user edited and resent the message.
     last_prompt: str | None = None
     last_prompt_cut: bool = False  # last_prompt is only the start of the prompt
+    # Prompt time of the newest turn taken from events.jsonl. A turn still there with
+    # an older prompt is over, even after the newer turn's own events are gone.
+    newest_start_ns: int = 0
+    # Transcript turns already used for a trace. A lost turn with the same prompt
+    # must not be sent with their steps.
+    claimed_turns: list = field(default_factory=list)
     git_repo: str | None = None
     git_ref: str | None = None
 
@@ -142,7 +148,9 @@ def _remove_if_unused(d: Path) -> None:
                 return
             if (d / "pending").exists():
                 (d / "pending").rmdir()  # fails if not empty, which keeps the folder
-            for name in ("events.jsonl", "state.json", ".send-lock", ".lock"):
+            # A hook killed in the middle of a write leaves a .tmp file.
+            names = ("events.jsonl", "events.tmp", "state.json", "state.tmp", ".send-lock", ".lock")
+            for name in names:
                 (d / name).unlink(missing_ok=True)
             d.rmdir()
     except OSError:
