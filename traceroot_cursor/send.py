@@ -18,9 +18,6 @@ import hashlib
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.id_generator import IdGenerator
 
-SPAN_PATH = "traceroot.span.path"
-SPAN_IDS_PATH = "traceroot.span.ids_path"
-
 
 class SeededIds(IdGenerator):
     """Same seed, same build order -> same ids."""
@@ -55,13 +52,11 @@ class _Collect(SpanProcessor):
             ids = ids + [format(pid, "016x")]
         path = path + [span.name]
         self._paths[span.context.span_id] = (path, ids)
-        span.set_attribute(SPAN_PATH, path)
-        span.set_attribute(SPAN_IDS_PATH, ids)
-        repo, ref = self._git
-        if repo:
-            span.set_attribute("traceroot.git.repo", repo)
-        if ref:
-            span.set_attribute("traceroot.git.ref", ref)
+        span.set_attribute("traceroot.span.path", path)
+        span.set_attribute("traceroot.span.ids_path", ids)
+        for name, value in zip(("repo", "ref"), self._git):
+            if value:
+                span.set_attribute(f"traceroot.git.{name}", value)
 
     def on_end(self, span: ReadableSpan) -> None:
         self.spans.append(span)

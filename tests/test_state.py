@@ -1,4 +1,5 @@
 import json
+import os
 import time
 
 import pytest
@@ -54,9 +55,10 @@ def test_pending_listed_oldest_first_across_conversations(isolated):
     assert [r["key"] for r in state.list_pending(now)] == ["a", "b"]
 
 
-def test_unreadable_pending_file_dropped(isolated):
+@pytest.mark.parametrize("content", ["{not json", "[]"])
+def test_unreadable_pending_file_dropped(isolated, content):
     state.save_pending("c1", "k", pending("k", time.time_ns()))
-    next((isolated / "state").glob("*/pending/*.json")).write_text("{not json")
+    next((isolated / "state").glob("*/pending/*.json")).write_text(content)
 
     assert (state.list_pending(), state.has_pending("c1", "k")) == ([], False)
 
@@ -108,3 +110,43 @@ def test_stray_pending_file_survives_cap_drop(isolated, stray, monkeypatch):
     dropped = [state.save_pending("c1", f"k{n}", pending(f"k{n}", now + n)) for n in (1, 2)]
 
     assert (dropped, stray.exists()) == ([["k0"], ["k1"]], True)
+
+
+def test_stray_pending_file_survives_listing(stray):
+    assert ([r["key"] for r in state.list_pending()], stray.exists()) == (["k0"], True)
+
+
+def age(cid, ns):
+    """Make every file of a conversation look last written ns ago."""
+    then = time.time_ns() - ns
+    for f in (state.STATE_ROOT / cid).rglob("*"):
+        os.utime(f, ns=(then, then))
+
+
+def conversation(cid):
+    with state.conversation_lock(cid):
+        state.save_state(cid, state.ConversationState())
+        state.write_events(cid, [])
+        state.has_pending(cid, "k")  # creates pending/
+    return state.STATE_ROOT / cid
+
+
+def test_unused_conversation_folder_removed(isolated):
+    old, recent = conversation("old"), conversation("recent")
+    age("old", state.UNUSED_TTL_NS)
+    age("recent", state.UNUSED_TTL_NS - 60 * 10**9)
+
+    state.drop_stale_everywhere()
+
+    assert (old.exists(), (recent / "state.json").exists()) == (False, True)
+
+
+def test_unused_folder_with_pending_file_kept_whole(isolated):
+    """An unsent turn, or a file the user put there, keeps its conversation's state."""
+    folder = conversation("c1")
+    (folder / "pending" / "notes.json").write_text("{}")
+    age("c1", state.UNUSED_TTL_NS)
+
+    state.drop_stale_everywhere()
+
+    assert (folder / "pending" / "notes.json").exists() and (folder / "state.json").exists()

@@ -89,14 +89,9 @@ def _load_runs(dirs: list[Path], events: list[dict], since_ns: int) -> list[dict
                 stops.remove(stop)
             elif len(turns) == len(stops) == 1:
                 stop = stops[0]
-            runs.append(
-                {
-                    "id": f.stem,
-                    "turn": turn,
-                    "stop": stop,
-                    "end_ns": event_ns(stop or {}) or mtime_ns,
-                }
-            )
+            stop = stop or {}
+            end_ns = event_ns(stop) or mtime_ns
+            runs.append({"id": f.stem, "turn": turn, "stop": stop, "end_ns": end_ns})
     return sorted(runs, key=lambda r: (r["end_ns"], r["turn"].index))
 
 
@@ -116,7 +111,7 @@ def attach_subagents(
 
     def own_events(run: dict, stops: list[dict]) -> list[dict]:
         # A subagent resumed in the same turn has one event file for all its runs.
-        end_ns = event_ns(run["stop"] or {}) or stop_ns
+        end_ns = event_ns(run["stop"]) or stop_ns
         begin_ns = max([event_ns(e) for e in stops if event_ns(e) < end_ns], default=since_ns - 1)
         with _state.conversation_lock(run["id"]):
             recorded = _state.read_events(run["id"])
@@ -154,7 +149,7 @@ def attach_subagents(
 
         # This level claims its runs before any of them looks for its own subagents.
         for call, run in linked:
-            child_id, child, stop = run["id"], run["turn"], run["stop"] or {}
+            child_id, child, stop = run["id"], run["turn"], run["stop"]
             try:
                 child_events = own_events(run, _stops_of(child_id, parent_events))
                 below = [top.parent / child_id / "subagents", top / "subagents"]

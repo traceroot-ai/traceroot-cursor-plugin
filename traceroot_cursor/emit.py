@@ -41,13 +41,7 @@ from .text import (
     middle_truncate,
 )
 
-RECORD_EVENTS = {
-    "beforeSubmitPrompt",
-    "postToolUse",
-    "postToolUseFailure",
-    "afterAgentResponse",
-    "subagentStop",
-}
+RECORD_EVENTS = {"beforeSubmitPrompt", *TOOL_EVENTS, "afterAgentResponse", "subagentStop"}
 _KEEP_FIELDS = (
     "generation_id",
     "prompt",
@@ -87,12 +81,8 @@ _RETRY_PER_STOP = 3
 _STOP_BUDGET_S = 20.0
 
 
-# ---------------------------------------------------------------------------
-# Lazy helpers (monkeypatched by tests; opentelemetry and traceroot are imported lazily)
-# ---------------------------------------------------------------------------
-
-
 def _exporter(cfg):
+    # Imported here, like traceroot below: recording hooks run without them.
     from opentelemetry.exporter.otlp.proto.http import Compression
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
@@ -123,9 +113,10 @@ def _resolve_git(payload: dict, st) -> tuple:
     try:
         from traceroot import git_context
 
-        ctx = git_context.git_context_from_files(roots[0] if roots else ".")
-        st.git_repo = ctx.get("git_repo") or st.git_repo
-        st.git_ref = ctx.get("git_ref")
+        if roots:  # with no folder open, the hook's own folder is not the user's repo
+            ctx = git_context.git_context_from_files(roots[0])
+            st.git_repo = ctx.get("git_repo") or st.git_repo
+            st.git_ref = ctx.get("git_ref")
     except Exception:
         pass
     # traceroot reads only <root>/.git. In a worktree that is a file, and in a
@@ -173,11 +164,6 @@ def _export(cfg, spans) -> bool:
     th.start()
     th.join(_SEND_TIMEOUT_S + 1)
     return result == [SpanExportResult.SUCCESS]
-
-
-# ---------------------------------------------------------------------------
-# Dispatch
-# ---------------------------------------------------------------------------
 
 
 def dispatch(payload: dict) -> dict:
@@ -300,20 +286,16 @@ def _matches(on_disk: str, recorded: str, cut: bool) -> bool:
     return on_disk.startswith(recorded) if cut else on_disk == recorded
 
 
-def _find_turn(
-    turns: list[_t.Turn],
-    prompt: str,
-    cut: bool,
-    want: str,
-    want_cut: bool,
-    st: _state.ConversationState,
-) -> _t.Turn | None:
-    """The newest unsent turn on disk with this prompt (any prompt if none was recorded)."""
+def _find_turn(turns: list[_t.Turn], prompt: tuple, want: tuple, st) -> _t.Turn | None:
+    """The newest unsent turn on disk with this prompt (any prompt if none was recorded).
+
+    prompt and want are (text, whether it was cut).
+    """
     if not turns:
         return None
 
     def has_prompt(turn: _t.Turn) -> bool:
-        return _matches(_prompt_head(turn.user_text), _prompt_head(prompt), cut)
+        return _matches(_prompt_head(turn.user_text), *prompt)
 
     last = turns[-1]
     is_new = (
@@ -326,23 +308,21 @@ def _find_turn(
         # A different prompt at the last sent index: the user edited and resent it.
         or (
             st.last_prompt is not None
-            and bool(prompt)
+            and prompt[0]
             and last.index == st.last_turn_index
             and not _matches(_prompt_head(last.user_text), st.last_prompt, st.last_prompt_cut)
         )
     )
-    if is_new and (not prompt or has_prompt(last)):
+    if is_new and (not prompt[0] or has_prompt(last)):
         return last
-    if not prompt:
+    if not prompt[0]:
         return None
     # The next message can already be on disk, so this turn may not be the last.
     # A repeated prompt ("continue") also matches old turns, so the answer must
     # match too. With no answer recorded, only the first unsent turn counts.
     for turn in reversed(turns[st.last_turn_index + 1 : -1]):
         if has_prompt(turn) and (
-            _matches(_last_text(turn), want, want_cut)
-            if want
-            else turn.index == st.last_turn_index + 1
+            _matches(_last_text(turn), *want) if want[0] else turn.index == st.last_turn_index + 1
         ):
             return turn
     return None
@@ -352,9 +332,7 @@ def _last_text(turn: _t.Turn) -> str:
     return turn.steps[-1].text.strip() if turn.steps else ""
 
 
-def _read_settled(
-    tpath: str, prompt: str, want: str, st: _state.ConversationState, max_chars: int
-) -> _t.Turn | None:
+def _read_settled(tpath: str, prompt: tuple, want: tuple, st) -> _t.Turn | None:
     """Read this turn from the transcript, waiting up to _SETTLE_TIMEOUT_S for it.
 
     Cursor can fire stop before the transcript has this turn's lines. Two waits:
@@ -372,19 +350,13 @@ def _read_settled(
     Returns None if this turn never shows up, so the caller builds the turn
     from hook events instead.
     """
-    prompt, cut = _real_head(prompt, max_chars)
-    want, want_cut = _real_head(want, max_chars)
     deadline = time.monotonic() + _SETTLE_TIMEOUT_S
     while True:
         records = _t.read_records(tpath)
-        turn = _find_turn(_t.all_turns(records), prompt, cut, want, want_cut, st)
+        turn = _find_turn(_t.all_turns(records), prompt, want, st)
         if turn and (
             turn.ended
-            or (
-                _matches(_last_text(turn), want, want_cut)
-                if want
-                else not _t.has_turn_markers(records)
-            )
+            or (_matches(_last_text(turn), *want) if want[0] else not _t.has_turn_markers(records))
         ):
             return turn
         if time.monotonic() >= deadline:
@@ -411,22 +383,24 @@ def _turn_from_events(events: list[dict]) -> _t.Turn | None:
     return _t.Turn(index=-1, user_text=prompt or "", steps=[_t.Step(text, tools)], ended=True)
 
 
-def _mark_fallback_turn(st, turns: list[_t.Turn], prompt: str, cut: bool) -> None:
-    """Move the sent-turn marker for a turn built from hook events.
+def _mark_sent(st, settled: _t.Turn | None, turns: list[_t.Turn], prompt: tuple) -> None:
+    """Move the sent-turn marker. turns is what the transcript holds.
 
-    turns is what the transcript holds. If its last turn was already sent, it
-    lags and this turn should land at the next index, so mark that one and keep
-    this prompt to tell that line from a new turn later. Otherwise this turn's
-    line is on disk under a prompt that did not match, so mark the last line.
+    With no settled turn, this turn was built from hook events. If the last turn
+    on disk was already sent, the transcript lags and this turn should land at the
+    next index, so mark that one and keep this prompt to tell that line from a new
+    turn later. Otherwise this turn's line is on disk under a prompt that did not
+    match, so mark the last line.
     """
-    if not turns:
-        return
-    if len(turns) <= st.last_turn_index + 1:
+    line = settled or (turns[-1] if len(turns) > st.last_turn_index + 1 else None)
+    if line:
+        # Set, not raised: after a rewrite the index can go down.
+        st.last_turn_index = line.index
+        st.last_prompt, st.last_prompt_cut = _prompt_head(line.user_text), False
+    elif turns:
         st.last_turn_index = len(turns)
-        st.last_prompt, st.last_prompt_cut = _prompt_head(prompt) or None, cut
-    else:
-        st.last_turn_index = turns[-1].index
-        st.last_prompt, st.last_prompt_cut = _prompt_head(turns[-1].user_text), False
+        st.last_prompt, st.last_prompt_cut = prompt[0] or None, prompt[1]
+    st.last_turn_count = len(turns)
 
 
 def _send(cfg, rec: dict) -> bool:
@@ -469,15 +443,10 @@ def _send_pending(cfg, first: dict | None, deadline: float) -> None:
     to the back of the line, so one the server always rejects cannot block the rest.
     Older turns start only while a full send still fits before the deadline.
     """
-    dest = _dest(cfg)
-    sent_first = (first["conversation_id"], first["key"]) if first else None
-    older = [
-        r
-        for r in _state.list_pending()
-        if r.get("dest") == dest and (r["conversation_id"], r["key"]) != sent_first
-    ]
-    queue = ([first] if first else []) + older[:_RETRY_PER_STOP]
-    for rec in queue:
+    pending = [r for r in _state.list_pending() if r.get("dest") == _dest(cfg)]
+    sent_first = first and (first["conversation_id"], first["key"])
+    older = [r for r in pending if (r["conversation_id"], r["key"]) != sent_first]
+    for rec in ([first] if first else []) + older[:_RETRY_PER_STOP]:
         if rec is not first and deadline - time.monotonic() < _SEND_TIMEOUT_S + 1:
             debug_log("stop: out of time, older unsent turns wait for the next stop")
             return
@@ -511,12 +480,12 @@ def handle_stop(payload: dict) -> None:
     with _state.conversation_lock(cid):
         before = _state.load_state(cid)
         mine, _ = _split_events(_state.drop_stale(_state.read_events(cid)), gid, stop_ns)
-    prompt, want = _prompt_and_answer(mine)
-    prompt = prompt or ""
+    prompt, want = (_real_head(s or "", cfg.max_chars) for s in _prompt_and_answer(mine))
+    prompt = (_prompt_head(prompt[0]), prompt[1])
     # Slow work stays outside the lock: the next prompt's beforeSubmitPrompt blocks
     # Cursor and waits on it with a 5s timeout. Polling the transcript, importing
     # traceroot for git and parsing a long transcript can each take seconds.
-    settled = _read_settled(tpath, prompt, want, before, cfg.max_chars) if tpath else None
+    settled = _read_settled(tpath, prompt, want, before) if tpath else None
     used: dict = {}
     if settled:
         try:
@@ -535,8 +504,8 @@ def handle_stop(payload: dict) -> None:
                 key = gid
             elif turn.index >= 0:
                 # The index alone repeats after Cursor rewrites the transcript.
-                digest = hashlib.sha256(turn.user_text.encode()).hexdigest()[:8]
-                key = f"turn-{turn.index}-{digest}"
+                text = turn.user_text.encode(errors="surrogatepass")
+                key = f"turn-{turn.index}-{hashlib.sha256(text).hexdigest()[:8]}"
             else:
                 key = f"events-{min(map(event_ns, mine), default=stop_ns)}"
             if key not in st.emitted_keys and not _state.has_pending(cid, key):
@@ -557,14 +526,8 @@ def handle_stop(payload: dict) -> None:
                 for old in _state.save_pending(cid, key, rec):
                     debug_log(f"stop: dropped turn {old}, over {_state.PENDING_MAX} unsent")
                 st.git_repo, st.git_ref = before.git_repo, before.git_ref
-                if settled is not None:
-                    # Set, not raised: after a rewrite the index can go down.
-                    st.last_turn_index = turn.index
-                    st.last_prompt, st.last_prompt_cut = _prompt_head(turn.user_text), False
-                elif tpath:
-                    _mark_fallback_turn(st, on_disk, *_real_head(prompt, cfg.max_chars))
                 if tpath:
-                    st.last_turn_count = len(on_disk)
+                    _mark_sent(st, settled, on_disk, prompt)
                 _state.save_state(cid, st)
         _state.write_events(cid, rest)
 

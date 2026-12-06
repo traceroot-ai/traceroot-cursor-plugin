@@ -110,3 +110,10 @@ def test_resolve_git_with_real_traceroot(tmp_path, workspace):
     repo, ref = emit._resolve_git(payload, state.ConversationState())
 
     assert (repo, ref) == ("acme/widgets", sha)
+
+
+def test_no_open_folder_ignores_hook_folder(fake_traceroot, checkout, monkeypatch):
+    """The hook's own folder can be any repo, such as this plugin's."""
+    monkeypatch.chdir(checkout["workspace_roots"][0])
+
+    assert emit._resolve_git({"workspace_roots": []}, state.ConversationState()) == (None, None)

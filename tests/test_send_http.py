@@ -2,6 +2,7 @@
 and how the server's answer decides whether a turn stays pending."""
 
 import gzip
+import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -74,3 +75,38 @@ def test_rejected_post_keeps_turn_pending(server):
 
     assert [r["key"] for r in state.list_pending()] == ["g1"]
     assert state.load_state(CID).emitted_keys == []
+
+
+HALF_EMOJI = "cut \ud83d"
+
+
+@pytest.mark.parametrize("max_chars", ["20000", "20"], ids=["whole", "cut"])
+def test_half_emoji_still_sends_every_text(server, isolated, monkeypatch, max_chars):
+    """Text cut in the middle of an emoji is not valid UTF-8, which the exporter refuses."""
+    monkeypatch.setenv("TRACEROOT_PLUGIN_MAX_CHARS", max_chars)
+    _, got = server
+    patch = HALF_EMOJI + " patch" * 10 + HALF_EMOJI
+    call = {"type": "tool_use", "name": "ApplyPatch", "input": patch}
+    lines = [
+        {"role": "user", "message": {"content": HALF_EMOJI}},
+        {"role": "assistant", "message": {"content": [call]}},
+        {"type": "turn_ended"},
+    ]
+    path = isolated / "t.jsonl"
+    path.write_text("\n".join(map(json.dumps, lines)))
+    base = {"conversation_id": CID}  # no generation_id, so the turn key hashes the prompt
+    emit.dispatch({**base, "hook_event_name": "beforeSubmitPrompt", "prompt": HALF_EMOJI})
+    failure = {"tool_name": "ApplyPatch", "tool_input": patch, "error_message": HALF_EMOJI}
+    emit.dispatch({**base, "hook_event_name": "postToolUseFailure", **failure})
+
+    emit.dispatch({**base, "hook_event_name": "stop", "transcript_path": str(path)})
+
+    assert (len(got), state.list_pending()) == (1, [])
+    (rs,) = got[0]["req"].resource_spans
+    by_name = {s.name: s for ss in rs.scope_spans for s in ss.spans}
+    tool = by_name["ApplyPatch"]
+    attrs = {a.key: a.value.string_value for a in tool.attributes}
+    assert attrs["input.value"].startswith("cut ?")
+    assert (attrs["output.value"], tool.status.message) == ("cut ?", "cut ?")
+    root = {a.key: a.value.string_value for a in by_name["Cursor Turn"].attributes}
+    assert root["input.value"] == "cut ?"

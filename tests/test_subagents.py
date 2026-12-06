@@ -85,12 +85,11 @@ class Scene:
     def child_path(self, child_id, home=None):
         return self.root / (home or self.cid) / "subagents" / f"{child_id}.jsonl"
 
-    def begin(self):
+    def begin(self, prompts=(), **task_over):
+        """Submit the turn's prompt and write its transcript, with one Task call per prompt."""
         emit.dispatch(hook("beforeSubmitPrompt", self.cid, prompt=TURN_PROMPT))
         # Tool times are backdated by their duration; leave room before the prompt.
         self.clock[0] += SECOND
-
-    def write_parent(self, prompts, **task_over):
         calls = [("Task", task_input(p, **task_over)) for p in prompts]
         records = [user_line(TURN_PROMPT), assistant_line("", calls), assistant_line(FINAL), ENDED]
         write_lines(self.path, records, self.clock[0])
@@ -108,19 +107,14 @@ class Scene:
         write_lines(path, records or default, self.clock[0] if mtime is None else mtime)
         return path
 
-    def child_tool(self, child_id, output, *, duration=30, use_id=None):
-        emit.dispatch(
-            hook(
-                "postToolUse",
-                child_id,
-                tool_name="Grep",
-                tool_input={"pattern": child_id},
-                tool_use_id=use_id or f"{child_id}-tool",
-                tool_output=output,
-                duration=duration,
-            )
-        )
+    def post_tool(self, cid, name, tool_input, use_id, output, duration):
+        result = {"tool_use_id": use_id, "tool_output": output, "duration": duration}
+        emit.dispatch(hook("postToolUse", cid, tool_name=name, tool_input=tool_input, **result))
         return self.clock[0]
+
+    def child_tool(self, child_id, output, *, use_id=None):
+        use_id = use_id or f"{child_id}-tool"
+        return self.post_tool(child_id, "Grep", {"pattern": child_id}, use_id, output, 30)
 
     def child_stop(self, child_id, prompt, call_id, *, owner=None, home=None, **over):
         fields = {
@@ -138,19 +132,8 @@ class Scene:
         emit.dispatch(hook("subagentStop", owner or self.cid, **fields))
         return self.clock[0]
 
-    def task_done(self, call_id, prompt, output, *, duration=100):
-        emit.dispatch(
-            hook(
-                "postToolUse",
-                self.cid,
-                tool_name="Task",
-                tool_input=task_input(prompt),
-                tool_use_id=call_id,
-                tool_output=output,
-                duration=duration,
-            )
-        )
-        return self.clock[0]
+    def task_done(self, call_id, prompt, output):
+        return self.post_tool(self.cid, "Task", task_input(prompt), call_id, output, 100)
 
     def spawn(self, child_id, prompt, call_id, *, stop=True, post=True, tool_out=None, **over):
         """A child that ran one Grep, then its subagentStop and the Task's postToolUse."""
@@ -257,8 +240,7 @@ def task_attr(exp, key):
 @pytest.fixture
 def one(scene, exporter):
     """A parent whose single Task ran a child with one Grep and a final answer."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     times = scene.spawn("c1", PROMPT_A, "call-1", tool_out="3 hits")
     scene.stop()
     return times
@@ -337,8 +319,7 @@ def test_child_span_runs_from_task_start_to_its_stop(exporter, one):
 
 def test_parallel_subagents_keep_own_call(scene, exporter):
     """Finishing in reverse order must not swap which Task call owns which child."""
-    scene.begin()
-    scene.write_parent([PROMPT_A, PROMPT_B])
+    scene.begin([PROMPT_A, PROMPT_B])
     scene.write_child("c-a", PROMPT_A)
     scene.write_child("c-b", PROMPT_B)
     scene.child_tool("c-a", "a hits")
@@ -354,8 +335,7 @@ def test_parallel_subagents_keep_own_call(scene, exporter):
 
 def test_same_prompt_subagents_pair_in_finish_order(scene, exporter):
     """Two calls with one prompt cannot be told apart, so the first to finish gets the first call."""
-    scene.begin()
-    scene.write_parent([PROMPT_A, PROMPT_A])
+    scene.begin([PROMPT_A, PROMPT_A])
     scene.write_child("c-z", PROMPT_A)
     scene.write_child("c-a", PROMPT_A)
     scene.child_tool("c-z", "z hits")
@@ -371,8 +351,7 @@ def test_same_prompt_subagents_pair_in_finish_order(scene, exporter):
 
 def test_same_prompt_with_one_child_attaches_none(scene, exporter):
     """With two equal calls and one child, a guess would show the wrong call's steps."""
-    scene.begin()
-    scene.write_parent([PROMPT_A, PROMPT_A])
+    scene.begin([PROMPT_A, PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1")
     scene.stop()
 
@@ -385,8 +364,7 @@ def test_same_prompt_with_one_child_attaches_none(scene, exporter):
 
 
 def test_task_without_post_takes_stop_output(scene, exporter):
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1", post=False, summary="Billing has three modules.")
     scene.stop()
 
@@ -395,8 +373,7 @@ def test_task_without_post_takes_stop_output(scene, exporter):
 
 def test_task_without_post_takes_stop_times(scene, exporter):
     """subagentStop fires when the child ends, so its duration backdates the start."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     times = scene.spawn("c1", PROMPT_A, "call-1", post=False, duration_ms=400)
     scene.stop()
     task = only(exporter, "Task")
@@ -405,8 +382,7 @@ def test_task_without_post_takes_stop_times(scene, exporter):
 
 
 def test_task_with_no_post_or_stop_takes_child_answer(scene, exporter):
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1", stop=False, post=False)
     scene.stop()
 
@@ -415,8 +391,7 @@ def test_task_with_no_post_or_stop_takes_child_answer(scene, exporter):
 
 def test_task_with_no_post_or_stop_takes_child_times(scene, exporter):
     """With no stop event, the child's own tool events are the only clock."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     times = scene.spawn("c1", PROMPT_A, "call-1", stop=False, post=False)
     scene.stop()
     task = only(exporter, "Task")
@@ -426,8 +401,7 @@ def test_task_with_no_post_or_stop_takes_child_times(scene, exporter):
 
 @pytest.fixture
 def errored(scene, exporter):
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1", post=False, status="error", summary="Could not read it.")
     scene.stop()
 
@@ -449,8 +423,7 @@ def test_error_status_marks_task_span_without_post(exporter, errored):
 
 def test_error_without_summary_or_answer_shows_message(scene, exporter):
     """A child that died before it answered leaves only the hook's error message."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.write_child("c1", PROMPT_A, records=[user_line(PROMPT_A)])
     scene.child_stop(
         "c1", PROMPT_A, "call-1", status="error", summary="", error_message="Model unavailable."
@@ -467,8 +440,7 @@ def test_error_without_summary_or_answer_shows_message(scene, exporter):
 )
 def test_child_model_name(scene, exporter, stop_model, expected):
     """A child that did not pick a model ran on the parent's."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1", model=stop_model)
     scene.stop()
     spans = by_id(exporter)
@@ -484,8 +456,7 @@ def test_child_model_name(scene, exporter, stop_model, expected):
 
 def test_child_model_falls_back_to_task_input(scene, exporter):
     """With no model on the stop event, the model the Task call asked for is the best guess."""
-    scene.begin()
-    scene.write_parent([PROMPT_A], model="gpt-5-mini")
+    scene.begin([PROMPT_A], model="gpt-5-mini")
     scene.write_child("c1", PROMPT_A)
     scene.child_tool("c1", "hits")
     scene.child_stop("c1", PROMPT_A, "call-1", model=None)
@@ -515,8 +486,7 @@ def inner_stop(request, scene):
 
 @pytest.fixture
 def waiting(scene, exporter):
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1")
 
 
@@ -558,8 +528,7 @@ def test_stop_with_parent_id_on_top_level_transcript_is_sent(scene, exporter):
 @pytest.mark.parametrize("home", ["c1", None], ids=["child-folder", "top-folder"])
 def test_grandchild_nests_under_child(scene, exporter, home):
     """Cursor may file a grandchild's transcript under its parent or under the top one."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.write_child("c1", PROMPT_A, tasks=[PROMPT_B])
     scene.write_child("g1", PROMPT_B, home=home)
     scene.child_tool("g1", "grand hits")
@@ -573,8 +542,7 @@ def test_grandchild_nests_under_child(scene, exporter, home):
 
 def test_grandchild_with_same_prompt_is_not_its_own_parent(scene, exporter):
     """A child can pass its prompt on as is; its own run must not match that call."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.write_child("c1", PROMPT_A, tasks=[PROMPT_A])
     scene.write_child("g1", PROMPT_A)
     scene.child_stop("g1", PROMPT_A, "call-2", owner="c1")
@@ -589,8 +557,7 @@ def test_grandchild_with_same_prompt_is_not_its_own_parent(scene, exporter):
 def chain(scene, length):
     """c1 starts c2, which starts c3, up to length; stops are filed under each one's parent."""
     prompts = [PROMPT_A, PROMPT_B, PROMPT_C]
-    scene.begin()
-    scene.write_parent([prompts[0]])
+    scene.begin([prompts[0]])
     for i in range(length):
         later = prompts[i + 1 : i + 2] if i + 1 < length else []
         scene.write_child(f"c{i + 1}", prompts[i], tasks=later)
@@ -619,8 +586,7 @@ def test_nesting_over_max_depth_still_sends_parent(scene, exporter, monkeypatch)
 def test_sibling_cap_keeps_max_per_turn(scene, exporter, monkeypatch):
     monkeypatch.setattr(subagents, "MAX_PER_TURN", 2)
     prompts = [f"{PROMPT_A} Part {n}." for n in range(4)]
-    scene.begin()
-    scene.write_parent(prompts)
+    scene.begin(prompts)
     for n, prompt in enumerate(prompts):
         scene.spawn(f"c{n}", prompt, f"call-{n}")
     scene.stop()
@@ -631,8 +597,7 @@ def test_sibling_cap_keeps_max_per_turn(scene, exporter, monkeypatch):
 def test_nested_cap_counts_whole_turn(scene, exporter, monkeypatch):
     """The cap is for the whole turn, not per level."""
     monkeypatch.setattr(subagents, "MAX_PER_TURN", 2)
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.write_child("c1", PROMPT_A, tasks=[PROMPT_B, PROMPT_C])
     scene.write_child("g1", PROMPT_B, home="c1")
     scene.write_child("g2", PROMPT_C, home="c1")
@@ -650,8 +615,7 @@ def test_nested_cap_counts_whole_turn(scene, exporter, monkeypatch):
 
 
 def test_missing_subagents_folder_sends_parent(scene, exporter):
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.task_done("call-1", PROMPT_A, "out")
     scene.stop()
 
@@ -660,8 +624,7 @@ def test_missing_subagents_folder_sends_parent(scene, exporter):
 
 def test_half_written_child_line_is_skipped(scene, exporter):
     """Cursor can still be writing the child's last line when the parent stops."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1")
     with open(scene.child_path("c1"), "a", encoding="utf-8") as fh:
         fh.write('{"role": "assist')
@@ -673,8 +636,7 @@ def test_half_written_child_line_is_skipped(scene, exporter):
 @pytest.fixture
 def hostile(scene, exporter):
     """A child file that makes the parser raise, next to a healthy sibling."""
-    scene.begin()
-    scene.write_parent([PROMPT_A, PROMPT_B])
+    scene.begin([PROMPT_A, PROMPT_B])
     scene.write_child("c-bad", PROMPT_A, records=[{"role": "user", "message": ["x"]}])
     scene.spawn("c-ok", PROMPT_B, "call-2")
     scene.stop()
@@ -690,8 +652,7 @@ def test_hostile_child_file_still_sends_parent(exporter, hostile):
 
 def test_old_turn_subagent_is_not_reused(scene, exporter):
     """A file from before this turn answered an earlier prompt that happened to be the same."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.write_child("c-old", PROMPT_A, mtime=scene.clock[0] - 3600 * SECOND)
     scene.task_done("call-1", PROMPT_A, "out")
     scene.stop()
@@ -702,8 +663,7 @@ def test_old_turn_subagent_is_not_reused(scene, exporter):
 def test_other_conversation_subagent_is_not_attached(isolated, clock, exporter):
     """A child with the same prompt in another conversation's folder is not ours."""
     mine, other = Scene(isolated, clock, "p1"), Scene(isolated, clock, "p2")
-    mine.begin()
-    mine.write_parent([PROMPT_A])
+    mine.begin([PROMPT_A])
     other.write_child("x1", PROMPT_A)
     other.child_tool("x1", "x hits")
     other.child_stop("x1", PROMPT_A, "call-9")
@@ -739,8 +699,7 @@ def test_parent_and_child_keep_own_tokens(scene, exporter, parent, child, expect
     def counts(pair):
         return dict(zip(("input_tokens", "output_tokens"), pair)) if pair else {}
 
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1", **counts(child))
     scene.stop(**counts(parent))
 
@@ -755,8 +714,7 @@ def test_parent_and_child_keep_own_tokens(scene, exporter, parent, child, expect
 @pytest.fixture
 def failed(scene, exporter):
     """A turn with a subagent whose first send failed, so it is stored pending."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1")
     exporter.answer = SpanExportResult.FAILURE
     scene.stop()
@@ -807,8 +765,7 @@ def test_sent_turn_clears_child_events(scene, exporter, one):
 
 def test_child_event_after_its_stop_remains(scene, exporter):
     """An event the child records after its own stop is not part of the sent run."""
-    scene.begin()
-    scene.write_parent([PROMPT_A])
+    scene.begin([PROMPT_A])
     scene.spawn("c1", PROMPT_A, "call-1")
     scene.child_tool("c1", "late hits")
     scene.stop()
@@ -818,8 +775,7 @@ def test_child_event_after_its_stop_remains(scene, exporter):
 
 def test_resumed_subagent_runs_keep_own_tool_events(scene, exporter):
     """One child file holds both runs; the same tool input must not mix their outputs."""
-    scene.begin()
-    scene.write_parent([PROMPT_A, PROMPT_B])
+    scene.begin([PROMPT_A, PROMPT_B])
     grep = [("Grep", {"pattern": "c1"})]
     records = [
         user_line(PROMPT_A),
@@ -847,8 +803,7 @@ def test_resumed_subagent_runs_keep_own_tool_events(scene, exporter):
 
 def test_subagent_resumed_from_older_turn_keeps_its_stop(scene, exporter):
     """The file starts with an older turn's run, which must not take this run's stop."""
-    scene.begin()
-    scene.write_parent([PROMPT_B])
+    scene.begin([PROMPT_B])
     old_run = [user_line(PROMPT_A), assistant_line("Old answer."), ENDED]
     new_run = [user_line(PROMPT_B), assistant_line("New answer."), ENDED]
     scene.write_child("c1", PROMPT_B, records=old_run + new_run)

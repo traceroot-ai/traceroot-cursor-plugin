@@ -42,14 +42,12 @@ def load_config() -> Config:
         max_chars = int(get("TRACEROOT_PLUGIN_MAX_CHARS", "max_chars", "20000"))
     except ValueError:
         max_chars = 20000
-    debug = get("TRACEROOT_PLUGIN_DEBUG", "debug").lower() in ("1", "true", "yes")
     # Same switch and values traceroot-py reads: false, 0, no or off turns tracing off.
     enabled_raw = os.environ.get("TRACEROOT_ENABLED") or str(f.get("enabled", ""))
-    enabled = enabled_raw.strip().lower() not in ("false", "0", "no", "off")
     return Config(
         api_key=get("TRACEROOT_API_KEY", "api_key"),
         host_url=get("TRACEROOT_HOST_URL", "host_url", "https://app.traceroot.ai"),
         max_chars=max_chars,
-        debug=debug,
-        enabled=enabled,
+        debug=get("TRACEROOT_PLUGIN_DEBUG", "debug").lower() in ("1", "true", "yes"),
+        enabled=enabled_raw.strip().lower() not in ("false", "0", "no", "off"),
     )

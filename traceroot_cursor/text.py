@@ -49,4 +49,5 @@ def canonical_input(v) -> str:
 
 def input_hash(v) -> str:
     """Stands in for a tool input too long to keep (see handle_record)."""
-    return hashlib.sha256(canonical_input(v).encode()).hexdigest()
+    # "surrogatepass": text cut in the middle of an emoji is not valid UTF-8.
+    return hashlib.sha256(canonical_input(v).encode(errors="surrogatepass")).hexdigest()

@@ -61,7 +61,8 @@ def read_records(path) -> list[dict]:
 
 
 def _blocks(rec: dict) -> list:
-    content = (rec.get("message") or {}).get("content")
+    message = rec.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     return [b for b in content or [] if isinstance(b, dict)]

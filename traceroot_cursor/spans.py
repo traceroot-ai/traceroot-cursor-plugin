@@ -30,7 +30,7 @@ from .text import (
     input_hash,
     middle_truncate,
 )
-from .transcript import turn_from_dict
+from .transcript import Step, turn_from_dict
 
 SDK_NAME = "traceroot-cursor-plugin"
 SDK_VERSION = "0.1.0"  # keep in sync with .cursor-plugin/plugin.json
@@ -48,6 +48,11 @@ OI: dict[str, str] = {
 }
 
 
+def _span_text(s, max_chars: int) -> str:
+    """Cut s to size. Half an emoji becomes "?", or the exporter drops the whole text."""
+    return middle_truncate(s, max_chars).encode(errors="replace").decode()
+
+
 def _same_input(event: dict, call_input) -> bool:
     if call_input is None:
         return False  # a missing input proves nothing
@@ -55,9 +60,7 @@ def _same_input(event: dict, call_input) -> bool:
         return True
     # Also for a cut input: a turn built from events holds the same cut copy.
     a = event.get("tool_input")
-    if a is None:
-        return False
-    return a == call_input or canonical_input(a) == canonical_input(call_input)
+    return a == call_input or (a is not None and canonical_input(a) == canonical_input(call_input))
 
 
 def match_tool_events(turn, tool_events: list[dict]) -> dict:
@@ -192,16 +195,15 @@ def build_turn_spans(
     user_text = turn.user_text or prompt_ev.get("prompt") or ""
     final_text = _last_text(turn) or response_ev.get("text")
 
-    root_attrs = {OI["INPUT"]: middle_truncate(user_text, max_chars)}
+    root_attrs = {OI["INPUT"]: _span_text(user_text, max_chars)}
+    root_attrs[f"cursor.{'subagent' if sub else 'turn'}.status"] = status or "unknown"
     if sub:
         root_attrs["cursor.subagent.id"] = sub["id"]
         root_attrs["cursor.subagent.type"] = str(sub["type"] or "unknown")
-        root_attrs["cursor.subagent.status"] = status or "unknown"
     else:
         root_attrs["tag.cursor"] = True
-        root_attrs["cursor.turn.status"] = status or "unknown"
     if final_text:
-        root_attrs[OI["OUTPUT"]] = middle_truncate(final_text, max_chars)
+        root_attrs[OI["OUTPUT"]] = _span_text(final_text, max_chars)
     root_name = "Cursor Subagent" if sub else "Cursor Turn"
     root = start(root_name, "AGENT", start_ns, root_attrs, parent)
 
@@ -209,16 +211,18 @@ def build_turn_spans(
     boundary = start_ns
     input_delta: dict | None = {"role": "user", "content": user_text}
 
-    for si, step in enumerate(turn.steps):
+    # Token counts need an LLM span to sit on, also when the transcript has no step.
+    steps = turn.steps or ([Step(final_text or "")] if _usage_attrs(usage, True) else [])
+    for si, step in enumerate(steps):
         step_events = [
             matches.get((si, ci)) or (_task_event(c["subagent"]) if c.get("subagent") else {})
             for ci, c in enumerate(step.tool_calls)
         ]
         tool_times = [_tool_times(e, boundary) for e in step_events]
+        last_step = si == len(steps) - 1
         # The model finished before its first tool ran.
-        llm_end = min((t[0] for t in tool_times if t), default=None)
-        if llm_end is None:
-            llm_end = max(final_ns, boundary) if si == len(turn.steps) - 1 else boundary
+        no_tools_end = max(final_ns, boundary) if last_step else boundary
+        llm_end = min((t[0] for t in tool_times if t), default=no_tools_end)
 
         output = step.text
         if step.tool_calls:
@@ -227,11 +231,11 @@ def build_turn_spans(
         llm_attrs = {
             OI["MODEL"]: model_name,
             OI["GEN_MODEL"]: model_name,
-            OI["OUTPUT"]: middle_truncate(output, max_chars),
-            **_usage_attrs(usage, last_step=si == len(turn.steps) - 1),
+            OI["OUTPUT"]: _span_text(output, max_chars),
+            **_usage_attrs(usage, last_step),
         }
         if input_delta:
-            llm_attrs[OI["INPUT"]] = middle_truncate(input_delta, max_chars)
+            llm_attrs[OI["INPUT"]] = _span_text(input_delta, max_chars)
         llm_span = start(model_name, "LLM", boundary, llm_attrs, root)
 
         results = []
@@ -243,12 +247,12 @@ def build_turn_spans(
             tool_output = ev.get("tool_output")
             if failed:
                 tool_output = tool_output or ev.get("error_message") or ev.get("error")
-            tool_output = middle_truncate(tool_output, max_chars)
+            tool_output = _span_text(tool_output, max_chars)
             tool_attrs = {
                 OI["TOOL_NAME"]: call["name"],
                 OI["GEN_TOOL"]: call["name"],
-                # middle_truncate keeps a string as is; ApplyPatch input is patch text.
-                OI["INPUT"]: middle_truncate(call.get("input"), max_chars),
+                # _span_text keeps a string as is; ApplyPatch input is patch text.
+                OI["INPUT"]: _span_text(call.get("input"), max_chars),
                 OI["OUTPUT"]: tool_output,
             }
             if tool_id:
@@ -256,7 +260,7 @@ def build_turn_spans(
             tool_span = start(call["name"], "TOOL", t_start, tool_attrs, llm_span)
             if failed:
                 # failure_type is timeout, error or permission_denied (Cursor hooks docs).
-                reason = middle_truncate(tool_output, 200)
+                reason = _span_text(tool_output, 200)
                 if ev.get("failure_type"):
                     reason = f"{ev['failure_type']}: {reason}"
                 tool_span.set_status(Status(StatusCode.ERROR, reason))

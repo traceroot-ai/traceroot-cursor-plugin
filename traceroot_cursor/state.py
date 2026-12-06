@@ -35,6 +35,8 @@ STATE_ROOT = Path.home() / ".cursor" / "state" / "traceroot"
 EVENT_TTL_NS = 24 * 3600 * 10**9
 # Unsent turns kept per conversation; the oldest goes first.
 PENDING_MAX = 50
+# A conversation's folder is removed after this long without a write.
+UNUSED_TTL_NS = 30 * EVENT_TTL_NS
 
 
 @dataclass
@@ -113,8 +115,25 @@ def drop_stale(events: list[dict]) -> list[dict]:
     return [e for e in events if now_ns - event_ns(e) < EVENT_TTL_NS]
 
 
+def _remove_if_unused(d: Path) -> None:
+    """Remove a conversation's folder, unless it was used lately or pending/ holds a file."""
+    try:
+        with conversation_lock(d.name):
+            if time.time_ns() - max(f.stat().st_mtime_ns for f in d.iterdir()) < UNUSED_TTL_NS:
+                return
+            if (d / "pending").exists():
+                (d / "pending").rmdir()  # fails if not empty, which keeps the folder
+            for name in ("events.jsonl", "state.json", ".lock"):
+                (d / name).unlink(missing_ok=True)
+            d.rmdir()
+    except OSError:
+        pass
+
+
 def drop_stale_everywhere() -> None:
-    """Drop expired events of every conversation, also ones that never get another stop."""
+    """Drop expired events and unused folders, also of chats that never get another stop."""
+    for lock in STATE_ROOT.glob("*/.lock"):
+        _remove_if_unused(lock.parent)
     for f in STATE_ROOT.glob("*/events.jsonl"):
         cid = f.parent.name
         with conversation_lock(cid):
@@ -185,8 +204,12 @@ def list_pending(now_ns: int | None = None) -> list[dict]:
     now_ns = now_ns or time.time_ns()
     out = []
     for f in sorted(STATE_ROOT.glob("*/pending/*.json"), key=lambda f: f.name):
+        if not _key_of(f):
+            continue  # not a turn, so not ours to delete
         try:
             rec = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(rec, dict):
+                raise ValueError("not a turn")
         except FileNotFoundError:
             continue  # another stop sent it meanwhile
         except Exception:

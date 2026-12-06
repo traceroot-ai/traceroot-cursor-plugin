@@ -51,6 +51,11 @@ def final(gid, text=FINAL_TEXT):
     return hook("afterAgentResponse", gid, text=text)
 
 
+def ask(gid, text, answer):
+    emit.dispatch(prompt(gid, text))
+    emit.dispatch(final(gid, answer))
+
+
 def stop(gid, **extra):
     return hook("stop", gid, **extra)
 
@@ -293,8 +298,7 @@ def test_stop_waits_for_prompt_line(exporter, clock, stale):
 def test_repeated_prompt_not_resent(exporter, clock, stale):
     """A second "continue" matches the old turn's text, so the index has to tell them apart."""
     first = "What does main.py print?"
-    emit.dispatch(prompt("g1", first))
-    emit.dispatch(final("g1", "It prints hello."))
+    ask("g1", first, "It prints hello.")
     emit.dispatch(stop("g1", transcript_path=str(stale), status="completed", model="gpt-5"))
     emit.dispatch(prompt("g2", first))
     emit.dispatch(shell("g2"))
@@ -482,8 +486,7 @@ def test_unknown_hook_records_nothing(exporter, clock):
 
 def events_turn(gid, text):
     """One turn with no transcript: prompt, final answer, stop."""
-    emit.dispatch(prompt(gid, text))
-    emit.dispatch(final(gid, f"answer to {text}"))
+    ask(gid, text, f"answer to {text}")
     emit.dispatch(stop(gid, status="completed"))
 
 
@@ -760,16 +763,13 @@ def test_lagging_transcript_twice_keeps_turns_apart(exporter, clock, isolated):
     """ "continue" three times with a slow transcript: turn C must not reuse turn B's steps."""
     path = isolated / "t.jsonl"
     done = {"transcript_path": str(path), "status": "completed", "model": "gpt-5"}
-    emit.dispatch(prompt("gA", "continue"))
-    emit.dispatch(final("gA", "answer A"))
+    ask("gA", "continue", "answer A")
     transcript(path, ("continue", "answer A", True))
     emit.dispatch(stop("gA", **done))
-    emit.dispatch(prompt("gB", "continue"))
-    emit.dispatch(final("gB", "answer B"))
+    ask("gB", "continue", "answer B")
     emit.dispatch(stop("gB", **done))  # transcript still ends with turn A
     transcript(path, ("continue", "answer A", True), ("continue", "answer B", True))
-    emit.dispatch(prompt("gC", "continue"))
-    emit.dispatch(final("gC", "answer C"))
+    ask("gC", "continue", "answer C")
 
     emit.dispatch(stop("gC", **done))  # transcript has B's line but not C's
 
@@ -786,8 +786,7 @@ def test_transcript_lagging_two_turns_does_not_resend_first(exporter, clock, iso
     path = transcript(isolated / "t.jsonl", ("continue", "answer A", True))
     done = {"transcript_path": str(path), "status": "completed", "model": "gpt-5"}
     for gid in ("gA", "gB", "gC"):
-        emit.dispatch(prompt(gid, "continue"))
-        emit.dispatch(final(gid, f"answer {gid[1]}"))
+        ask(gid, "continue", f"answer {gid[1]}")
         emit.dispatch(stop(gid, **done))
 
     assert [s.attributes[spans.OI["OUTPUT"]] for s in by_kind(exporter, "AGENT")] == [
@@ -802,8 +801,7 @@ def test_fallback_marker_moves_to_user_line_count(exporter, clock, isolated):
     path = transcript(isolated / "t.jsonl", ("continue", "answer A", True))
     emit.dispatch(prompt("gA", "continue"))
     emit.dispatch(stop("gA", transcript_path=str(path)))
-    emit.dispatch(prompt("gB", "continue"))
-    emit.dispatch(final("gB", "answer B"))
+    ask("gB", "continue", "answer B")
 
     emit.dispatch(stop("gB", transcript_path=str(path)))
 
@@ -876,8 +874,7 @@ def test_long_final_answer_ends_wait_early(exporter, clock, isolated, monkeypatc
     monkeypatch.setattr(emit, "_SETTLE_TIMEOUT_S", 1.5)
     answer = "The answer is " + "x" * 200
     path = transcript(isolated / "t.jsonl", ("q", answer, False))
-    emit.dispatch(prompt("g2", "q"))
-    emit.dispatch(final("g2", answer))
+    ask("g2", "q", answer)
     started = time.monotonic()
 
     emit.dispatch(stop("g2", transcript_path=str(path), status="completed", model="gpt-5"))
@@ -959,11 +956,9 @@ def test_predicted_line_that_never_lands_frees_the_slot(exporter, clock, stale):
     The old marker kept pointing at index 1, so every later turn was built from events too.
     """
     done = {"status": "completed", "model": "gpt-5"}
-    emit.dispatch(prompt("g1", "What does main.py print?"))
-    emit.dispatch(final("g1", "It prints hello."))
+    ask("g1", "What does main.py print?", "It prints hello.")
     emit.dispatch(stop("g1", transcript_path=str(stale), **done))
-    emit.dispatch(prompt("g2", "second question"))
-    emit.dispatch(final("g2", "answer two"))
+    ask("g2", "second question", "answer two")
     emit.dispatch(stop("g2", transcript_path=str(stale), **done))  # line 2 is not on disk
     write_lines(stale, FIXTURE.read_text().splitlines())  # index 1 holds a different prompt
     emit.dispatch(prompt("g3", "Run it and list the folder."))
@@ -979,15 +974,12 @@ def test_predicted_line_arriving_late_is_not_resent(exporter, clock, isolated):
     """A repeated prompt at the predicted index is the old line catching up, not a new turn."""
     path = transcript(isolated / "t.jsonl", ("first", "answer A", True))
     done = {"transcript_path": str(path), "status": "completed", "model": "gpt-5"}
-    emit.dispatch(prompt("gA", "first"))
-    emit.dispatch(final("gA", "answer A"))
+    ask("gA", "first", "answer A")
     emit.dispatch(stop("gA", **done))
-    emit.dispatch(prompt("gB", "again"))
-    emit.dispatch(final("gB", "answer B"))
+    ask("gB", "again", "answer B")
     emit.dispatch(stop("gB", **done))  # the line for "again" is not on disk yet
     transcript(path, ("first", "answer A", True), ("again", "answer B", True))
-    emit.dispatch(prompt("gC", "again"))
-    emit.dispatch(final("gC", "answer C"))
+    ask("gC", "again", "answer C")
 
     emit.dispatch(stop("gC", **done))  # the disk still ends at B's line
 
@@ -1051,12 +1043,10 @@ def test_no_generation_id_rewritten_index_sent_again(exporter, clock, isolated):
     for n in (2, 3):
         transcript(path, *turns[:n])
         text, answer, _ = turns[n - 1]
-        emit.dispatch(prompt(None, text))
-        emit.dispatch(final(None, answer))
+        ask(None, text, answer)
         emit.dispatch(stop(None, **done))
     transcript(path, ("q0", "a0", True), ("new q1", "a1 new", True))  # fewer lines than before
-    emit.dispatch(prompt(None, "new q1"))
-    emit.dispatch(final(None, "a1 new"))
+    ask(None, "new q1", "a1 new")
 
     emit.dispatch(stop(None, **done))
 
@@ -1065,8 +1055,7 @@ def test_no_generation_id_rewritten_index_sent_again(exporter, clock, isolated):
 
 def test_no_generation_id_key_hashes_prompt(exporter, clock, isolated):
     path = transcript(isolated / "t.jsonl", ("q0", "a0", True))
-    emit.dispatch(prompt(None, "q0"))
-    emit.dispatch(final(None, "a0"))
+    ask(None, "q0", "a0")
 
     emit.dispatch(stop(None, transcript_path=str(path), status="completed"))
 
@@ -1137,8 +1126,7 @@ def test_queued_next_message_keeps_both_turns_whole(exporter, clock, isolated, a
 def test_old_turn_with_same_prompt_not_taken_for_this_one(exporter, clock, isolated):
     """Plugin installed mid-chat, slow transcript: an old "continue" is not this "continue"."""
     path = two_step_transcript(isolated / "t.jsonl", ("continue", "old"), ("other", "a2"))
-    emit.dispatch(prompt("g3", "continue"))
-    emit.dispatch(final("g3", "new"))
+    ask("g3", "continue", "new")
 
     emit.dispatch(stop("g3", transcript_path=path))
 
@@ -1149,8 +1137,7 @@ def test_edited_last_message_sent_from_transcript(exporter, clock, isolated):
     """Resending an edited message keeps the same index and line count."""
     for gid, text in (("g1", "one"), ("g2", "one edited")):
         path = two_step_transcript(isolated / "t.jsonl", (text, "done"))
-        emit.dispatch(prompt(gid, text))
-        emit.dispatch(final(gid, "done"))
+        ask(gid, text, "done")
         emit.dispatch(stop(gid, transcript_path=path))
 
     assert steps_per_turn(exporter) == [("one", 2), ("one edited", 2)]
@@ -1329,3 +1316,15 @@ def test_old_pending_turn_without_usage_still_sends(exporter, clock):
     emit.dispatch({"hook_event_name": "stop", "conversation_id": "other"})
 
     assert llm_usage(exporter.get_finished_spans()) == [{}, {}]
+
+
+def test_turn_without_steps_carries_totals(exporter, clock, isolated):
+    """The transcript can end a turn with no assistant line. Its tokens still count."""
+    path = isolated / "t.jsonl"
+    write_lines(path, ['{"role": "user", "message": {"content": "hi"}}', '{"type": "turn_ended"}'])
+    ask("g1", "hi", "yo")
+
+    emit.dispatch(stop("g1", transcript_path=str(path), **COUNTS))
+
+    assert llm_usage(exporter.get_finished_spans()) == [TOTALS]
+    assert llm_outputs(exporter) == ["yo"]

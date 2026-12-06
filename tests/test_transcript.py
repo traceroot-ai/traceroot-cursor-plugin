@@ -52,3 +52,13 @@ def test_non_string_tool_name_becomes_string():
     turn = transcript.all_turns(records)[0]
 
     assert turn.steps[0].tool_calls == [{"name": "42", "input": {}}]
+
+
+def test_message_that_is_not_an_object_is_empty():
+    """One odd line must not cost the whole turn."""
+    records = [
+        {"role": "user", "message": {"content": "go"}},
+        {"role": "assistant", "message": ["x"]},
+    ]
+
+    assert transcript.all_turns(records) == [transcript.Turn(0, "go", [transcript.Step("")])]
