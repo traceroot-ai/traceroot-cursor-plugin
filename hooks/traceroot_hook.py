@@ -18,6 +18,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 def main() -> int:
     reply: dict = {}
     try:
+        if sys.argv[1:] == ["--recover"]:
+            from traceroot_cursor.emit import run_recovery
+
+            run_recovery()
+            return 0
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if payload.get("hook_event_name") == "beforeSubmitPrompt":

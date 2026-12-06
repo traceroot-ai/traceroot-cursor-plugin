@@ -81,6 +81,25 @@ def conversation_lock(conversation_id: str):
         yield
 
 
+@contextmanager
+def send_lock(conversation_id: str):
+    """Skip a chat another stop is exporting, without blocking recording hooks."""
+    with try_lock(_dir(conversation_id) / ".send-lock") as acquired:
+        yield acquired
+
+
+@contextmanager
+def try_lock(path: Path):
+    with path.open("a+") as fh:
+        if fcntl:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+        yield True
+
+
 def load_state(conversation_id: str) -> ConversationState:
     try:
         data = json.loads((_dir(conversation_id) / "state.json").read_text())
@@ -123,19 +142,22 @@ def _remove_if_unused(d: Path) -> None:
                 return
             if (d / "pending").exists():
                 (d / "pending").rmdir()  # fails if not empty, which keeps the folder
-            for name in ("events.jsonl", "state.json", ".lock"):
+            for name in ("events.jsonl", "state.json", ".send-lock", ".lock"):
                 (d / name).unlink(missing_ok=True)
             d.rmdir()
     except OSError:
         pass
 
 
+def event_conversations():
+    return (f.parent.name for f in STATE_ROOT.glob("*/events.jsonl"))
+
+
 def drop_stale_everywhere() -> None:
     """Drop expired events and unused folders, also of chats that never get another stop."""
     for lock in STATE_ROOT.glob("*/.lock"):
         _remove_if_unused(lock.parent)
-    for f in STATE_ROOT.glob("*/events.jsonl"):
-        cid = f.parent.name
+    for cid in event_conversations():
         with conversation_lock(cid):
             events = read_events(cid)
             kept = drop_stale(events)
@@ -175,6 +197,17 @@ def save_pending(conversation_id: str, key: str, record: dict) -> list[str]:
     for old in dropped:
         old.unlink(missing_ok=True)
     return [_key_of(old) for old in dropped]
+
+
+def load_pending(conversation_id: str, key: str) -> dict | None:
+    f = _pending_file(conversation_id, key)
+    return json.loads(f.read_text(encoding="utf-8")) if f else None
+
+
+def replace_pending(conversation_id: str, key: str, record: dict) -> None:
+    f = _pending_file(conversation_id, key)
+    if f:
+        _replace(f, json.dumps(record, default=str))
 
 
 def has_pending(conversation_id: str, key: str) -> bool:

@@ -95,19 +95,32 @@ def _load_runs(dirs: list[Path], events: list[dict], since_ns: int) -> list[dict
     return sorted(runs, key=lambda r: (r["end_ns"], r["turn"].index))
 
 
+def _background(call: dict) -> bool:
+    args = call.get("input")
+    return (
+        call["name"] == "Task" and isinstance(args, dict) and args.get("run_in_background") is True
+    )
+
+
+def _unfinished_background(call: dict) -> bool:
+    sub = call.get("subagent")
+    return _background(call) and not (sub and (sub["stop"] or sub["turn"]["ended"]))
+
+
 def attach_subagents(
     turn: _t.Turn, events: list[dict], tpath: str, stop_ns: int
-) -> dict[str, list[dict]]:
+) -> tuple[dict[str, list[dict]], bool]:
     """Set call["subagent"] on every tool call of turn that started one.
 
     A subagent that cannot be found or read is left out; the turn itself still
-    goes out. Returns the events used, by subagent id, for forget_events.
+    goes out. Returns used events and whether a background child is unfinished.
     """
     path = Path(tpath)
     top = path.parent if path.parent.name == path.stem else path.with_suffix("")
     since_ns = min((event_ns(e) for e in events if e.get("ts_ns")), default=0)
     taken: set[tuple[str, int]] = set()
     used: dict[str, list[dict]] = {}
+    waiting = False
 
     def own_events(run: dict, stops: list[dict]) -> list[dict]:
         # A subagent resumed in the same turn has one event file for all its runs.
@@ -118,6 +131,7 @@ def attach_subagents(
         return [e for e in recorded if begin_ns < event_ns(e) <= end_ns]
 
     def attach(parent: _t.Turn, parent_events: list[dict], dirs: list[Path], depth: int) -> None:
+        nonlocal waiting
         groups: dict[str, list[dict]] = {}
         for call in (c for step in parent.steps for c in step.tool_calls):
             if _prompt(call):
@@ -136,11 +150,32 @@ def attach_subagents(
                 for r in runs
                 if _norm(r["turn"].user_text) == prompt and (r["id"], r["turn"].index) not in taken
             ]
+            unlinked = []
+            pairs = []
+            for call in calls:
+                previous = call.get("subagent")
+                if not previous:
+                    unlinked.append(call)
+                    continue
+                run = next(
+                    (
+                        r
+                        for r in same
+                        if (r["id"], r["turn"].index) == (previous["id"], previous["turn"]["index"])
+                    ),
+                    None,
+                )
+                if run:
+                    same.remove(run)
+                    pairs.append((call, run))
+                else:
+                    waiting |= _unfinished_background(call)
             # Two calls with one prompt but a single run: whose it is, is unknown.
-            if len(same) < len(calls):
-                continue
-            # Tool events pair with equal calls in finish order too (match_tool_events).
-            for call, run in zip(calls, same[-len(calls) :]):
+            if len(same) >= len(unlinked) and unlinked:
+                pairs.extend(zip(unlinked, same[-len(unlinked) :]))
+            else:
+                waiting |= any(_background(c) for c in unlinked)
+            for call, run in pairs:
                 if len(taken) >= MAX_PER_TURN:
                     debug_log(f"stop: left out subagents over {MAX_PER_TURN} in one turn")
                     break
@@ -155,11 +190,13 @@ def attach_subagents(
                 below = [top.parent / child_id / "subagents", top / "subagents"]
                 attach(child, child_events, below, depth + 1)
                 args = call["input"]
+                waiting |= _background(call) and not (stop or child.ended)
                 call["subagent"] = {
                     "id": child_id,
                     "type": stop.get("subagent_type") or args.get("subagent_type") or "",
                     "model": stop.get("model_id") or stop.get("model") or args.get("model") or "",
                     "stop": stop,
+                    "end_ns": run["end_ns"],
                     "turn": asdict(child),
                     "events": child_events,
                 }
@@ -168,7 +205,7 @@ def attach_subagents(
                 debug_log(f"stop: skipped subagent {child_id}: {type(e).__name__}: {e}")
 
     attach(turn, events, [top / "subagents"], 1)
-    return used
+    return used, waiting
 
 
 def forget_events(used: dict[str, list[dict]]) -> None:

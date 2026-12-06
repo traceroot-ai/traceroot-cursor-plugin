@@ -35,6 +35,7 @@ class Turn:
     user_text: str
     steps: list = field(default_factory=list)
     ended: bool = False  # a turn_ended marker follows the user line
+    status: str = ""  # how the marker says it ended, in the stop hook's words
 
 
 def turn_from_dict(data: dict) -> Turn:
@@ -89,6 +90,14 @@ def _tool_call(name, args) -> dict:
     return {"name": str(name or "tool"), "input": args}
 
 
+def _end_status(rec: dict) -> str:
+    """completed, aborted or error. Cursor also writes a turn the user cancelled as an error."""
+    status = str(rec.get("status") or "")
+    if status == "error" and re.search(r"user_stopped|cancell?ed", str(rec.get("error")), re.I):
+        return "aborted"
+    return "completed" if status == "success" else status
+
+
 def all_turns(records: list[dict]) -> list[Turn]:
     """Return every turn in the transcript, oldest first."""
     turns: list[Turn] = []
@@ -99,6 +108,7 @@ def all_turns(records: list[dict]) -> list[Turn]:
             continue
         elif rec.get("type") == "turn_ended":
             turns[-1].ended = True
+            turns[-1].status = _end_status(rec)
         elif rec.get("role") == "assistant":
             tool_calls = [
                 _tool_call(b.get("name"), b.get("input"))

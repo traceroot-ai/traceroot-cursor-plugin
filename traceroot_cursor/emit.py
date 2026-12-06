@@ -26,6 +26,7 @@ import re
 import threading
 import time
 from dataclasses import asdict
+from pathlib import Path
 
 from . import state as _state
 from . import transcript as _t
@@ -41,9 +42,17 @@ from .text import (
     middle_truncate,
 )
 
-RECORD_EVENTS = {"beforeSubmitPrompt", *TOOL_EVENTS, "afterAgentResponse", "subagentStop"}
+RECORD_EVENTS = {
+    "beforeSubmitPrompt",
+    *TOOL_EVENTS,
+    "afterAgentResponse",
+    "afterAgentThought",
+    "subagentStop",
+}
 _KEEP_FIELDS = (
     "generation_id",
+    "parent_agent_id",
+    "transcript_path",  # on every event: the first prompt of a chat can have none yet
     "prompt",
     "text",
     "tool_name",
@@ -55,6 +64,8 @@ _KEEP_FIELDS = (
     "error",
     "failure_type",
 )
+# What stop would bring, kept for a turn whose stop never comes.
+_PROMPT_FIELDS = ("model", "model_id", "workspace_roots")
 _SUBAGENT_FIELDS = (
     "subagent_id",
     "child_conversation_id",
@@ -68,8 +79,14 @@ _SUBAGENT_FIELDS = (
     "duration_ms",
     *TOKEN_ATTRS,
 )
+_EXTRA_FIELDS = {
+    "beforeSubmitPrompt": _PROMPT_FIELDS,
+    "afterAgentThought": ("duration_ms",),
+    "subagentStop": _SUBAGENT_FIELDS,
+}
 _LONG_FIELDS = {"tool_output", "text", "prompt", "task", "summary"}
 
+_LOST_QUIET_NS = 60 * 10**9
 _SETTLE_TIMEOUT_S = 2.0
 _SETTLE_POLL_S = 0.1
 _SEND_TIMEOUT_S = 5.0
@@ -79,6 +96,11 @@ _RETRY_PER_STOP = 3
 # Time one stop may spend from entry; an older turn starts only if a full send
 # still fits. Leaves room under Cursor's 30s for uv start-up and process exit.
 _STOP_BUDGET_S = 20.0
+_WORKER_BUDGET_S = 120.0
+_SUBAGENT_WAIT_NS = 60 * 10**9
+_WORKER_MAX_DELAY_S = 15.0
+_WORKER_START_GRACE_S = 10.0
+_HOOK = Path(__file__).resolve().parents[1] / "hooks" / "traceroot_hook.py"
 
 
 def _exporter(cfg):
@@ -177,12 +199,19 @@ def dispatch(payload: dict) -> dict:
 
 
 def handle_record(payload: dict) -> None:
+    event = payload.get("hook_event_name")
     cid = payload.get("conversation_id")
+    if event == "subagentStop":
+        cid = payload.get("parent_agent_id") or cid
     cfg = load_config()
     if not cid or not cfg.api_key or not cfg.enabled:
         return
-    ev = {"event": payload.get("hook_event_name"), "ts_ns": time.time_ns()}
-    for k in _KEEP_FIELDS + (_SUBAGENT_FIELDS if ev["event"] == "subagentStop" else ()):
+    if event == "afterAgentThought":
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return
+    ev = {"event": event, "ts_ns": time.time_ns()}
+    for k in _KEEP_FIELDS + _EXTRA_FIELDS.get(ev["event"], ()):
         if k in payload:
             v = payload[k]
             ev[k] = middle_truncate(v, cfg.max_chars) if k in _LONG_FIELDS else v
@@ -196,6 +225,74 @@ def handle_record(payload: dict) -> None:
         _state.append_event(cid, ev)
     if ev["event"] == "beforeSubmitPrompt":
         _warm_uv()
+    if ev["event"] == "subagentStop" or (
+        not is_subagent(payload) and not payload.get("parent_agent_id")
+    ):
+        _start_recovery(cfg)
+
+
+def _worker_lock(cfg):
+    return _state.try_lock(_state.STATE_ROOT / f".recovery-{_dest(cfg)}.lock")
+
+
+def _start_recovery(cfg) -> None:
+    """Keep dependency startup and recovery outside Cursor's hook process."""
+    import subprocess
+
+    try:
+        with _worker_lock(cfg) as available:
+            if not available:
+                return
+            starting = _state.STATE_ROOT / f".recovery-{_dest(cfg)}.starting"
+            if (
+                starting.exists()
+                and time.time_ns() - starting.stat().st_mtime_ns < _WORKER_START_GRACE_S * 10**9
+            ):
+                return
+            subprocess.Popen(
+                [
+                    "sh",
+                    "-c",
+                    'uv run --quiet --script "$1" --recover || python3 "$1" --recover',
+                    "sh",
+                    str(_HOOK),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            starting.touch()
+    except OSError as e:
+        debug_log(f"stop: could not start recovery: {type(e).__name__}")
+
+
+def run_recovery() -> None:
+    cfg = load_config()
+    if not cfg.enabled or not cfg.api_key:
+        return
+    with _worker_lock(cfg) as acquired:
+        if not acquired:
+            return
+        deadline = time.monotonic() + _WORKER_BUDGET_S
+        delay = 1.0
+        while deadline - time.monotonic() >= _SEND_TIMEOUT_S + 1:
+            # A config file can change while the worker waits.
+            current = load_config()
+            if not current.enabled or _dest(current) != _dest(cfg):
+                return
+            _recover_lost(current, "", 0, time.time_ns(), deadline - (_SEND_TIMEOUT_S + 1))
+            _send_pending(current, None, deadline)
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+            delay = min(delay * 2, _WORKER_MAX_DELAY_S)
+    # A parent can stop near the end of this worker's lifetime. Give its deferred
+    # trace a fresh worker, without restarting the clock for ordinary failures.
+    if any(
+        rec.get("dest") == _dest(cfg)
+        and rec.get("subagent_wait", {}).get("until", 0) >= time.time_ns() - _SUBAGENT_WAIT_NS
+        for rec in _state.list_pending()
+    ):
+        _start_recovery(cfg)
 
 
 _WARM_RETRY_S = 600  # a warm-up still running (or killed) is not started again sooner
@@ -251,13 +348,25 @@ def _split_events(events: list[dict], gid: str | None, stop_ns: int) -> tuple[li
     if gid:
         # Events tagged with another turn's id stay put, so a turn whose stop never
         # came cannot leak its tool results into this trace.
-        mine = [e for e in early if e.get("generation_id") in (gid, None)]
-        return mine, [e for e in early if e.get("generation_id") not in (gid, None)] + late
-    # No generation id to match on: this turn starts at the last prompt. Older
-    # events belong to a turn whose stop never came; drop them so they cannot
-    # merge into this trace.
+        prompts = [e for e in early if e.get("event") == "beforeSubmitPrompt"]
+        start = next((event_ns(e) for e in prompts if e.get("generation_id") == gid), None)
+        end = min(
+            (event_ns(e) for e in prompts if start is not None and event_ns(e) > start),
+            default=stop_ns + 1,
+        )
+
+        def belongs(e):
+            if e.get("generation_id"):
+                return e["generation_id"] == gid
+            return (start <= event_ns(e) < end) if start is not None else not prompts
+
+        return [e for e in early if belongs(e)], [e for e in early if not belongs(e)] + late
+    # Keep older turns available for recovery.
     starts = [event_ns(e) for e in early if e.get("event") == "beforeSubmitPrompt"]
-    return [e for e in early if not starts or event_ns(e) >= max(starts)], late
+    start = max(starts, default=0)
+    return [e for e in early if event_ns(e) >= start], [
+        e for e in early if event_ns(e) < start
+    ] + late
 
 
 def _prompt_and_answer(events: list[dict]) -> tuple[str | None, str]:
@@ -378,7 +487,12 @@ def _turn_from_events(events: list[dict]) -> _t.Turn | None:
         for e in sorted(events, key=event_ns)
         if e.get("event") in TOOL_EVENTS
     ]
-    if prompt is None and not tools and not text:
+    if (
+        prompt is None
+        and not tools
+        and not text
+        and not any(e.get("event") == "afterAgentThought" for e in events)
+    ):
         return None
     return _t.Turn(index=-1, user_text=prompt or "", steps=[_t.Step(text, tools)], ended=True)
 
@@ -436,6 +550,33 @@ def _send(cfg, rec: dict) -> bool:
     return True
 
 
+def _finish_subagents(rec: dict) -> bool:
+    """Refresh a deferred trace before its first export and freeze it for retries."""
+    wait = rec.get("subagent_wait")
+    if not wait:
+        return True
+    cid = rec["conversation_id"]
+    now = time.time_ns()
+    turn = _t.turn_from_dict(rec["turn"])
+    with _state.conversation_lock(cid):
+        late = [
+            e
+            for e in _state.read_events(cid)
+            if e.get("event") == "subagentStop"
+            and rec["stop_ns"] < event_ns(e) <= wait["until"]
+            and e.get("generation_id") in (None, wait["generation_id"])
+        ]
+    used, waiting = attach_subagents(turn, rec["events"] + late, wait["path"], now)
+    if waiting and now < wait["until"]:
+        return False
+    rec["turn"] = asdict(turn)
+    del rec["subagent_wait"]
+    with _state.conversation_lock(cid):
+        _state.replace_pending(cid, rec["key"], rec)
+    forget_events(used)
+    return True
+
+
 def _send_pending(cfg, first: dict | None, deadline: float) -> None:
     """Send this turn, then up to _RETRY_PER_STOP older ones. Stop at the first failure.
 
@@ -446,22 +587,179 @@ def _send_pending(cfg, first: dict | None, deadline: float) -> None:
     pending = [r for r in _state.list_pending() if r.get("dest") == _dest(cfg)]
     sent_first = first and (first["conversation_id"], first["key"])
     older = [r for r in pending if (r["conversation_id"], r["key"]) != sent_first]
-    for rec in ([first] if first else []) + older[:_RETRY_PER_STOP]:
-        if rec is not first and deadline - time.monotonic() < _SEND_TIMEOUT_S + 1:
+    retries = 0
+    for rec in ([first] if first else []) + older:
+        is_retry = rec is not first
+        if retries >= _RETRY_PER_STOP:
+            return
+        if is_retry and deadline - time.monotonic() < _SEND_TIMEOUT_S + 1:
             debug_log("stop: out of time, older unsent turns wait for the next stop")
             return
         ok = False
         try:
-            ok = _send(cfg, rec)
+            cid, key = rec["conversation_id"], rec["key"]
+            with _state.send_lock(cid) as acquired:
+                if not acquired:
+                    continue
+                with _state.conversation_lock(cid):
+                    if key in _state.load_state(cid).emitted_keys:
+                        continue
+                    rec = _state.load_pending(cid, key)
+                if not rec or rec.get("dest") != _dest(cfg) or not _finish_subagents(rec):
+                    continue
+                retries += is_retry
+                try:
+                    ok = _send(cfg, rec)
+                finally:
+                    if not ok:
+                        with _state.conversation_lock(cid):
+                            _state.requeue_pending(cid, key, time.time_ns())
         except ImportError as e:
             debug_log(f"stop: cannot send, {e.name} is not installed; install uv (see README)")
         except Exception as e:
             debug_log(f"stop: could not build turn {rec.get('key')}: {type(e).__name__}: {e}")
         if not ok:
-            cid = rec.get("conversation_id") or ""
-            with _state.conversation_lock(cid):
-                _state.requeue_pending(cid, rec.get("key") or "", time.time_ns())
             return  # likely offline; the next stop tries again
+
+
+def _turn_key(gid, turn: _t.Turn, start_ns: int) -> str:
+    if gid:
+        return gid
+    if turn.index < 0:
+        return f"events-{start_ns}"
+    text = turn.user_text.encode(errors="surrogatepass")
+    return f"turn-{turn.index}-{hashlib.sha256(text).hexdigest()[:8]}"
+
+
+def _queue_turn(cfg, cid, key, turn, events, payload, stop_ns, git, subagent_wait=None) -> dict:
+    """Store the trace before consuming its events or attempting a send."""
+    rec = {
+        "conversation_id": cid,
+        "key": key,
+        "turn": asdict(turn),
+        "events": events,
+        "model": payload.get("model_id") or payload.get("model") or "",
+        "status": payload.get("status") or "",
+        "stop_ns": stop_ns,
+        "git": list(git),
+        "dest": _dest(cfg),
+    }
+    if subagent_wait:
+        rec["subagent_wait"] = subagent_wait
+    for field in TOKEN_ATTRS:
+        if field in payload:
+            rec.setdefault("usage", {})[field] = payload[field]
+    for old in _state.save_pending(cid, key, rec):
+        debug_log(f"stop: dropped turn {old}, over {_state.PENDING_MAX} unsent")
+    return rec
+
+
+def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, current_start: int) -> None:
+    with _state.conversation_lock(cid):
+        events = sorted(_state.drop_stale(_state.read_events(cid)), key=event_ns)
+        st = _state.load_state(cid)
+    starts = [e for e in events if e.get("event") == "beforeSubmitPrompt"]
+    # A normal stop can already have consumed the newer prompt in this chat.
+    for start, following in zip(starts, starts[1:] + [None]):
+        if time.monotonic() >= deadline:
+            return
+        start_ns = event_ns(start)
+        next_ns = event_ns(following) if following else now_ns
+        gid = start.get("generation_id")
+        mine = [
+            e
+            for e in events
+            if (gid and e.get("generation_id") == gid)
+            or (not e.get("generation_id") and start_ns <= event_ns(e) < next_ns)
+        ]
+        if any(
+            is_subagent(e) or e.get("parent_agent_id")
+            for e in mine
+            if e.get("event") != "subagentStop"
+        ):
+            continue
+        path = next((Path(e["transcript_path"]) for e in mine if e.get("transcript_path")), None)
+        if path is None:
+            projects = _state.STATE_ROOT.parent.parent / "projects"
+            path = next(projects.glob(f"*/agent-transcripts/{cid}/{cid}.jsonl"), None)
+
+        superseded = following is not None or start_ns < current_start
+        modified = 0
+        turn = None
+        if path:
+            try:
+                modified = path.stat().st_mtime_ns
+                turns = _t.all_turns(_t.read_records(path))
+                if path.stat().st_mtime_ns != modified:
+                    continue
+            except OSError:
+                turns = []
+            head, cut = _real_head(start.get("prompt") or "", cfg.max_chars)
+            matches = [
+                t
+                for t in turns
+                if (superseded or t.index > st.last_turn_index)
+                and _matches(_prompt_head(t.user_text), _prompt_head(head), cut)
+            ]
+            if modified >= start_ns and len(matches) == 1:
+                turn = matches[0]
+
+        if not superseded and (
+            not turn
+            or not turn.ended
+            or turn.index != turns[-1].index
+            or now_ns - max(modified, max(map(event_ns, mine))) < _LOST_QUIET_NS
+        ):
+            continue
+        settled = turn
+        turn = turn or _turn_from_events(mine)
+        if turn is None:
+            continue
+        key = _turn_key(gid, turn, start_ns)
+        stop_ns = max(max(map(event_ns, mine)), min(modified, next_ns))
+        git = _resolve_git(start, _state.ConversationState())
+        waiting = False
+        try:
+            used, waiting = (
+                attach_subagents(turn, mine, str(path), now_ns) if settled else ({}, False)
+            )
+        except Exception as e:
+            debug_log(f"stop: recovering without subagents: {type(e).__name__}")
+            used = {}
+        with _state.conversation_lock(cid):
+            st = _state.load_state(cid)
+            current = _state.read_events(cid)
+            if not superseded and path.stat().st_mtime_ns != modified:
+                continue  # transcript changed during preparation
+            if start not in current:
+                continue  # another stop already took this turn
+            if key not in st.emitted_keys and not _state.has_pending(cid, key):
+                metadata = {
+                    "model": start.get("model_id") or start.get("model"),
+                    "status": turn.status,
+                }
+                wait = _subagent_wait(path, gid, now_ns) if waiting else None
+                _queue_turn(cfg, cid, key, turn, mine, metadata, stop_ns, git, wait)
+                if settled and settled.index > st.last_turn_index:
+                    _mark_sent(st, settled, turns, ("", False))
+                    _state.save_state(cid, st)
+            _state.write_events(cid, [e for e in current if e not in mine])
+        if not waiting:
+            forget_events(used)
+
+
+def _recover_lost(cfg, cid: str, current_start: int, now_ns: int, deadline: float) -> None:
+    for chat in _state.event_conversations():
+        if time.monotonic() >= deadline:
+            return
+        try:
+            _recover_chat(cfg, chat, now_ns, deadline, current_start if chat == cid else 0)
+        except Exception as e:
+            debug_log(f"stop: recovery failed for conversation={chat}: {type(e).__name__}")
+
+
+def _subagent_wait(path, gid, now_ns):
+    return {"path": str(path), "generation_id": gid, "until": now_ns + _SUBAGENT_WAIT_NS}
 
 
 def handle_stop(payload: dict) -> None:
@@ -487,9 +785,10 @@ def handle_stop(payload: dict) -> None:
     # traceroot for git and parsing a long transcript can each take seconds.
     settled = _read_settled(tpath, prompt, want, before) if tpath else None
     used: dict = {}
+    waiting = False
     if settled:
         try:
-            used = attach_subagents(settled, mine, tpath, stop_ns)
+            used, waiting = attach_subagents(settled, mine, tpath, stop_ns)
         except Exception as e:
             debug_log(f"stop: sending without subagents: {type(e).__name__}: {e}")
     git = _resolve_git(payload, before)
@@ -500,38 +799,23 @@ def handle_stop(payload: dict) -> None:
         mine, rest = _split_events(_state.drop_stale(_state.read_events(cid)), gid, stop_ns)
         turn = settled or _turn_from_events(mine)
         if turn is not None:
-            if gid:
-                key = gid
-            elif turn.index >= 0:
-                # The index alone repeats after Cursor rewrites the transcript.
-                text = turn.user_text.encode(errors="surrogatepass")
-                key = f"turn-{turn.index}-{hashlib.sha256(text).hexdigest()[:8]}"
-            else:
-                key = f"events-{min(map(event_ns, mine), default=stop_ns)}"
+            key = _turn_key(gid, turn, min(map(event_ns, mine), default=stop_ns))
             if key not in st.emitted_keys and not _state.has_pending(cid, key):
-                rec = {
-                    "conversation_id": cid,
-                    "key": key,
-                    "turn": asdict(turn),
-                    "events": mine,
-                    "model": payload.get("model_id") or payload.get("model") or "",
-                    "status": payload.get("status") or "",
-                    "stop_ns": stop_ns,
-                    "usage": {k: payload[k] for k in TOKEN_ATTRS if k in payload},
-                    "git": list(git),
-                    "dest": _dest(cfg),
-                }
-                # Stored before the send: if the hook is killed mid-send, the
-                # events are already gone from events.jsonl but the turn is not.
-                for old in _state.save_pending(cid, key, rec):
-                    debug_log(f"stop: dropped turn {old}, over {_state.PENDING_MAX} unsent")
+                wait = _subagent_wait(tpath, gid, stop_ns) if waiting else None
+                rec = _queue_turn(cfg, cid, key, turn, mine, payload, stop_ns, git, wait)
                 st.git_repo, st.git_ref = before.git_repo, before.git_ref
                 if tpath:
                     _mark_sent(st, settled, on_disk, prompt)
                 _state.save_state(cid, st)
         _state.write_events(cid, rest)
 
-    if rec:
+    if rec and not waiting:
         forget_events(used)
+    current_start = min(
+        (event_ns(e) for e in mine if e.get("event") == "beforeSubmitPrompt"), default=0
+    )
+    _recover_lost(cfg, cid, current_start, stop_ns, deadline - (_SEND_TIMEOUT_S + 1))
     _send_pending(cfg, rec, deadline)
     _state.drop_stale_everywhere()
+    if any(r.get("dest") == _dest(cfg) for r in _state.list_pending()):
+        _start_recovery(cfg)

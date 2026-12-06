@@ -45,37 +45,28 @@ def checkout(isolated):
     return {"workspace_roots": [str(isolated / "ws")]}
 
 
-def test_git_env_used_without_checkout(isolated, monkeypatch):
+@pytest.mark.parametrize(
+    ("repo_var", "repo", "ref_var", "ref"),
+    [
+        ("TRACEROOT_GIT_REPO", "acme/app", "TRACEROOT_GIT_REF", "deadbeef"),
+        ("GITHUB_REPOSITORY", "acme/ci", "GITHUB_SHA", "cafef00d"),
+    ],
+    ids=["plugin-env", "ci-env"],
+)
+def test_git_env_used_without_checkout(isolated, monkeypatch, repo_var, repo, ref_var, ref):
     """A workspace with no .git still gets the repo and ref the user set."""
-    monkeypatch.setenv("TRACEROOT_GIT_REPO", "acme/app")
-    monkeypatch.setenv("TRACEROOT_GIT_REF", "deadbeef")
+    monkeypatch.setenv(repo_var, repo)
+    monkeypatch.setenv(ref_var, ref)
 
     git = emit._resolve_git({"workspace_roots": [str(isolated)]}, state.ConversationState())
 
-    assert git == ("acme/app", "deadbeef")
+    assert git == (repo, ref)
 
 
-def test_ci_git_env_used_without_checkout(isolated, monkeypatch):
-    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/ci")
-    monkeypatch.setenv("GITHUB_SHA", "cafef00d")
-
-    git = emit._resolve_git({"workspace_roots": [str(isolated)]}, state.ConversationState())
-
-    assert git == ("acme/ci", "cafef00d")
-
-
-def test_git_ref_follows_new_commit(fake_traceroot, checkout):
-    """The agent commits mid-conversation: the next turn must carry the new commit."""
-    st = state.ConversationState(git_repo="acme/app", git_ref=OLD_SHA)
-
-    git = emit._resolve_git(checkout, st)
-
-    assert git == ("acme/app", NEW_SHA)
-
-
-def test_git_ref_read_when_only_repo_known(fake_traceroot, checkout):
-    """A conversation that knew the repo but not the commit still looks the commit up."""
-    st = state.ConversationState(git_repo="acme/app", git_ref=None)
+@pytest.mark.parametrize("known_ref", [OLD_SHA, None], ids=["refresh-old-ref", "read-missing-ref"])
+def test_git_ref_refreshes_when_repo_is_known(fake_traceroot, checkout, known_ref):
+    """A known repo gets the current commit, whether its old ref is stale or absent."""
+    st = state.ConversationState(git_repo="acme/app", git_ref=known_ref)
 
     git = emit._resolve_git(checkout, st)
 

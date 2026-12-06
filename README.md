@@ -31,6 +31,12 @@ Cursor can fire `stop` before the transcript has this turn's lines. The plugin w
 
 A turn counts as sent only when traceroot accepts it. If the send fails (offline, server error, timeout), the turn stays in `pending/` and the next `stop` in any conversation sends it again, for up to 24 hours. A resend reuses the same span ids, so traceroot keeps one copy. Tracing never blocks Cursor: every error is swallowed and the hook always exits 0.
 
+If Cursor misses a stop, a background worker or the next stop in any chat can recover the turn. Recovery starts when the original chat has a newer prompt, or when the transcript shows the turn ended and has been quiet for a minute. Recovered turns use the saved hook data and matching transcript. Usage-limit errors show as errors and user cancellations show as aborted. The server estimates token counts for recovered turns. Recovery uses the same pending queue and deduplicates late stops.
+
+Cursor thinking text and duration appear in the matching model span’s metadata when Cursor sends them. Thinking text uses the same truncation as other trace text.
+
+Recording hooks and a stop that leaves pending work can start a detached worker. It checks for missed turns and retries queued uploads for about two minutes, with up to 15 seconds between checks. Later hooks can pick up work left in the queue.
+
 Cursor counts tokens per turn, not per model step. The turn's totals go on its last LLM span, and the other LLM spans of that turn carry 0, so the trace total is right. A subagent's totals go on its own last LLM span. Cursor leaves the counts out of some turns, such as cancelled ones, and does not always send them for subagents. Those LLM spans carry no counts, and traceroot estimates them from the text. traceroot works out the cost from the model name.
 
 ## Install
@@ -76,6 +82,6 @@ echo '{"hook_event_name":"stop","conversation_id":"c1","generation_id":"g1","tra
 
 ## Not covered yet
 
-- A background subagent that is still running at `stop` shows only the steps it had taken by then.
+- If a background subagent is still running when its parent stops, the worker waits up to about a minute for it. After that, the parent trace sends with the child steps available.
 - Subagent steps when Cursor writes no transcript. The `Task` call itself still shows.
 - Token counts for each model step. Cursor gives hooks only the turn's total.

@@ -15,6 +15,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACEROOT_API_KEY", "test-key")
     monkeypatch.setattr(emit, "_SETTLE_TIMEOUT_S", 0.3)
     monkeypatch.setattr(emit, "_warm_uv", lambda: None)  # never spawn uv from tests
+    monkeypatch.setattr(emit, "_start_recovery", lambda cfg: None)
     return tmp_path
 
 
@@ -73,3 +74,17 @@ def clock(monkeypatch):
         emit, "time", SimpleNamespace(time_ns=tick, monotonic=time.monotonic, sleep=time.sleep)
     )
     return now
+
+
+@pytest.fixture
+def worker_clock(clock, monkeypatch):
+    """Advance the worker's backoff and transcript age without waiting in real time."""
+    elapsed = []
+
+    def sleep(delay):
+        elapsed.append(delay)
+        clock[0] += round(delay * 10**9)
+
+    monkeypatch.setattr(emit.time, "sleep", sleep)
+    monkeypatch.setattr(emit.time, "monotonic", lambda: sum(elapsed))
+    return elapsed

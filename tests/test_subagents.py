@@ -385,40 +385,36 @@ def test_same_prompt_with_one_child_attaches_none(scene, exporter):
 # ---------------------------------------------------------------------------
 
 
-def test_task_without_post_takes_stop_output(scene, exporter):
+@pytest.mark.parametrize(
+    ("stop", "summary", "expected"),
+    [
+        (True, "Billing has three modules.", "Billing has three modules."),
+        (False, "", CHILD_ANSWER),
+    ],
+    ids=["stop-summary", "child-answer"],
+)
+def test_task_without_post_takes_output(scene, exporter, stop, summary, expected):
     scene.begin([PROMPT_A])
-    scene.spawn("c1", PROMPT_A, "call-1", post=False, summary="Billing has three modules.")
+    scene.spawn("c1", PROMPT_A, "call-1", post=False, stop=stop, summary=summary)
     scene.stop()
 
-    assert only(exporter, "Task").attributes["output.value"] == "Billing has three modules."
+    assert only(exporter, "Task").attributes["output.value"] == expected
 
 
-def test_task_without_post_takes_stop_times(scene, exporter):
-    """subagentStop fires when the child ends, so its duration backdates the start."""
+@pytest.mark.parametrize(
+    ("timed_event", "duration_ms"),
+    [("stop", 400), ("tool", 30)],
+    ids=["stop-time", "child-tool-time"],
+)
+def test_task_without_post_takes_times(scene, exporter, timed_event, duration_ms):
+    """Use stop-event timing when available, otherwise the child tool event."""
     scene.begin([PROMPT_A])
-    times = scene.spawn("c1", PROMPT_A, "call-1", post=False, duration_ms=400)
-    scene.stop()
-    task = only(exporter, "Task")
-
-    assert (task.start_time, task.end_time) == (times["stop"] - 400 * MS, times["stop"])
-
-
-def test_task_with_no_post_or_stop_takes_child_answer(scene, exporter):
-    scene.begin([PROMPT_A])
-    scene.spawn("c1", PROMPT_A, "call-1", stop=False, post=False)
-    scene.stop()
-
-    assert only(exporter, "Task").attributes["output.value"] == CHILD_ANSWER
-
-
-def test_task_with_no_post_or_stop_takes_child_times(scene, exporter):
-    """With no stop event, the child's own tool events are the only clock."""
-    scene.begin([PROMPT_A])
-    times = scene.spawn("c1", PROMPT_A, "call-1", stop=False, post=False)
+    times = scene.spawn("c1", PROMPT_A, "call-1", post=False, stop=timed_event == "stop")
     scene.stop()
     task = only(exporter, "Task")
 
-    assert (task.start_time, task.end_time) == (times["tool"] - 30 * MS, times["tool"])
+    end = times[timed_event]
+    assert (task.start_time, task.end_time) == (end - duration_ms * MS, end)
 
 
 @pytest.fixture
@@ -747,21 +743,21 @@ def retry():
     emit.dispatch(hook("stop", "other"))
 
 
+@pytest.fixture
+def retry_after_child_file_deleted(scene, failed):
+    scene.child_path("c1").unlink()
+    retry()
+
+
 def span_ids(spans):
     return [(s.context.trace_id, s.context.span_id) for s in spans]
 
 
-def test_retry_resends_same_span_ids(scene, exporter, failed):
-    scene.child_path("c1").unlink()
-    retry()
-
+def test_retry_resends_same_span_ids(exporter, retry_after_child_file_deleted):
     assert span_ids(exporter.attempts[1]) == span_ids(exporter.attempts[0])
 
 
-def test_retry_keeps_child_tree_after_file_deleted(scene, exporter, failed):
-    scene.child_path("c1").unlink()
-    retry()
-
+def test_retry_keeps_child_tree_after_file_deleted(exporter, retry_after_child_file_deleted):
     assert tree(exporter) == SINGLE
 
 
@@ -899,3 +895,94 @@ def test_subagent_stop_stores_only_known_fields(clock):
             "reasoning_tokens": 5,
         }
     ]
+
+
+@pytest.mark.parametrize("child_started", [True, False])
+def test_background_child_finishes_after_parent(scene, exporter, worker_clock, child_started):
+    scene.begin([PROMPT_A], run_in_background=True)
+    if child_started:
+        scene.write_child("c1", PROMPT_A, records=[user_line(PROMPT_A)])
+    scene.post_tool(
+        scene.cid, "Task", task_input(PROMPT_A, run_in_background=True), "call-1", "Started", 100
+    )
+    scene.stop()
+    assert exporter.attempts == []
+    assert [r["key"] for r in state.list_pending()] == ["p1-gen"]
+
+    scene.write_child("c1", PROMPT_A)
+    scene.child_tool("c1", "late search output")
+    finished = scene.child_stop(
+        "c1",
+        PROMPT_A,
+        "call-1",
+        owner="c1",
+        parent_agent_id=scene.cid,
+        generation_id=f"{scene.cid}-gen",
+    )
+    emit.run_recovery()
+
+    (child,) = named(exporter, "Cursor Subagent")
+    (root,) = named(exporter, "Cursor Turn")
+    (task,) = named(exporter, "Task")
+    assert child.attributes["output.value"] == CHILD_ANSWER
+    assert named(exporter, "Grep")[0].attributes["output.value"] == "late search output"
+    assert root.end_time == task.end_time == child.end_time == finished
+    assert child.parent.span_id == task.context.span_id
+    scene.stop()
+    assert len(exporter.attempts) == 1
+
+
+@pytest.mark.parametrize("child_started", [True, False])
+def test_background_wait_expires_with_available_steps(scene, exporter, clock, child_started):
+    scene.begin([PROMPT_A], run_in_background=True)
+    if child_started:
+        scene.write_child(
+            "c1", PROMPT_A, records=[user_line(PROMPT_A), assistant_line("Partial result")]
+        )
+    scene.stop()
+    assert exporter.attempts == []
+
+    clock[0] += emit._SUBAGENT_WAIT_NS
+    emit.dispatch(hook("stop", "separate-chat"))
+
+    assert len(named(exporter, "Cursor Turn")) == 1
+    assert [s.attributes["output.value"] for s in named(exporter, "Cursor Subagent")] == (
+        ["Partial result"] if child_started else []
+    )
+    assert state.list_pending() == []
+
+
+def test_background_retry_uses_frozen_child(scene, exporter):
+    scene.begin([PROMPT_A], run_in_background=True)
+    scene.stop()
+    scene.write_child("c1", PROMPT_A)
+    scene.child_stop("c1", PROMPT_A, "call-1")
+    exporter.answer = SpanExportResult.FAILURE
+    emit.dispatch(hook("stop", "separate-chat"))
+    (before,) = state.list_pending()
+    assert "subagent_wait" not in before
+
+    scene.child_path("c1").unlink()
+    exporter.answer = SpanExportResult.SUCCESS
+    emit.dispatch(hook("stop", "separate-chat"))
+    first, second = exporter.attempts
+    assert [s.context for s in first] == [s.context for s in second]
+    assert named(exporter, "Cursor Subagent")[0].attributes["output.value"] == CHILD_ANSWER
+
+
+def test_expiring_worker_hands_off_child_wait(scene, exporter, worker_clock, monkeypatch):
+    scene.begin([PROMPT_A], run_in_background=True)
+    scene.stop()
+    starts = []
+
+    def start(cfg):
+        with emit._worker_lock(cfg) as acquired:
+            assert acquired
+            starts.extend(r["key"] for r in state.list_pending())
+
+    monkeypatch.setattr(emit, "_start_recovery", start)
+    monkeypatch.setattr(emit, "_WORKER_BUDGET_S", 10)
+    emit.run_recovery()
+
+    assert starts == ["p1-gen"]
+    assert exporter.attempts == []
