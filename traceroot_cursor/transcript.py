@@ -77,6 +77,18 @@ def clean_user_text(text: str) -> str:
     return m.group(1) if m else _TIMESTAMP_RE.sub("", text).strip()
 
 
+def _tool_call(name, args) -> dict:
+    """One tool call, under the name and input its hooks report.
+
+    Cursor can wrap a call, such as a subagent's Task:
+      CallDynamicTool {"namespace": "cursor", "toolName": "Task", "arguments": {..}}
+    """
+    wrapped = name == "CallDynamicTool" and isinstance(args, dict)
+    if wrapped and args.get("toolName") and "arguments" in args:
+        name, args = args["toolName"], args["arguments"]
+    return {"name": str(name or "tool"), "input": args}
+
+
 def all_turns(records: list[dict]) -> list[Turn]:
     """Return every turn in the transcript, oldest first."""
     turns: list[Turn] = []
@@ -89,7 +101,7 @@ def all_turns(records: list[dict]) -> list[Turn]:
             turns[-1].ended = True
         elif rec.get("role") == "assistant":
             tool_calls = [
-                {"name": str(b.get("name") or "tool"), "input": b.get("input")}
+                _tool_call(b.get("name"), b.get("input"))
                 for b in _blocks(rec)
                 if b.get("type") == "tool_use"
             ]

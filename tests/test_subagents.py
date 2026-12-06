@@ -256,6 +256,28 @@ def test_tree_nests_child_under_task(exporter, one):
     assert tree(exporter) == SINGLE
 
 
+@pytest.mark.parametrize("post", [True, False], ids=["with-post", "without-post"])
+def test_wrapped_task_call_nests_child(scene, exporter, post):
+    """Cursor can wrap the Task call in the transcript, while its hooks still say Task."""
+    scene.begin([PROMPT_A])
+    wrapped = {"namespace": "cursor", "toolName": "Task", "arguments": task_input(PROMPT_A)}
+    lookup = {"namespace": "cursor", "toolName": "Task"}
+    records = [
+        user_line(TURN_PROMPT),
+        assistant_line("", [("GetDynamicTools", lookup)]),
+        assistant_line("", [("CallDynamicTool", wrapped)]),
+        assistant_line(FINAL),
+        ENDED,
+    ]
+    write_lines(scene.path, records, scene.clock[0])
+    scene.spawn("c1", PROMPT_A, "call-1", post=post)
+    scene.stop()
+
+    assert tree(exporter) == expect(*SINGLE, PARENT_LLM, ("GetDynamicTools", "TOOL", "gpt-5"))
+    output = "c1 task output" if post else "c1 summary"
+    assert only(exporter, "Task").attributes["output.value"] == output
+
+
 def test_all_spans_share_one_trace(exporter, one):
     """A split trace would show the subagent as an unrelated run."""
     assert len({s.context.trace_id for s in exporter.get_finished_spans()}) == 1

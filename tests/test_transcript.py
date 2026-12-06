@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from traceroot_cursor import transcript
 
 FIXTURE = Path(__file__).parent / "fixtures" / "two-turn" / "transcript.jsonl"
@@ -62,3 +64,27 @@ def test_message_that_is_not_an_object_is_empty():
     ]
 
     assert transcript.all_turns(records) == [transcript.Turn(0, "go", [transcript.Step("")])]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (
+            {"namespace": "cursor", "toolName": "WebFetch", "arguments": {"url": "https://a.test"}},
+            {"name": "WebFetch", "input": {"url": "https://a.test"}},
+        ),
+        ({"toolName": "Task"}, {"name": "CallDynamicTool", "input": {"toolName": "Task"}}),
+        ({"arguments": {}}, {"name": "CallDynamicTool", "input": {"arguments": {}}}),
+        ("cut off", {"name": "CallDynamicTool", "input": "cut off"}),
+    ],
+    ids=["wrapped", "no-arguments", "no-tool-name", "not-an-object"],
+)
+def test_wrapped_tool_call(args, expected):
+    """A wrapped call shows as the real tool; one that cannot be unwrapped stays as it is."""
+    block = {"type": "tool_use", "name": "CallDynamicTool", "input": args}
+    records = [
+        {"role": "user", "message": {"content": "go"}},
+        {"role": "assistant", "message": {"content": [block]}},
+    ]
+
+    assert transcript.all_turns(records)[0].steps[0].tool_calls == [expected]
