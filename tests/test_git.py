@@ -1,0 +1,109 @@
+import re
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from traceroot_cursor import emit, state
+
+OLD_SHA = "1" * 40
+NEW_SHA = "2" * 40
+
+
+@pytest.fixture
+def fake_traceroot(monkeypatch):
+    """A stand-in for traceroot.git_context that reads a checkout's .git, as the real one does."""
+
+    def git_context_from_files(root):
+        git = Path(root) / ".git"
+        url = re.search(r"url = .*github\.com[:/](.+?)(?:\.git)?\n", (git / "config").read_text())
+        return {"git_repo": url.group(1), "git_ref": (git / "HEAD").read_text().strip()}
+
+    pkg = types.ModuleType("traceroot")
+    mod = types.ModuleType("traceroot.git_context")
+    mod.git_context_from_files = git_context_from_files
+    pkg.git_context = mod
+    monkeypatch.setitem(sys.modules, "traceroot", pkg)
+    monkeypatch.setitem(sys.modules, "traceroot.git_context", mod)
+    for name in ("TRACEROOT_GIT_REPO", "TRACEROOT_GIT_REF", "GITHUB_REPOSITORY", "GITHUB_SHA"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def checkout(isolated):
+    """A workspace whose HEAD is NEW_SHA, on a github origin."""
+    git = isolated / "ws" / ".git"
+    git.mkdir(parents=True)
+    (git / "config").write_text('[remote "origin"]\n\turl = https://github.com/acme/app.git\n')
+    (git / "HEAD").write_text(NEW_SHA + "\n")
+    return {"workspace_roots": [str(isolated / "ws")]}
+
+
+def test_git_env_used_without_checkout(isolated, monkeypatch):
+    """A workspace with no .git still gets the repo and ref the user set."""
+    monkeypatch.setenv("TRACEROOT_GIT_REPO", "acme/app")
+    monkeypatch.setenv("TRACEROOT_GIT_REF", "deadbeef")
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+
+    git = emit._resolve_git({"workspace_roots": [str(isolated)]}, state.ConversationState())
+
+    assert git == ("acme/app", "deadbeef")
+
+
+def test_ci_git_env_used_without_checkout(isolated, monkeypatch):
+    monkeypatch.delenv("TRACEROOT_GIT_REPO", raising=False)
+    monkeypatch.delenv("TRACEROOT_GIT_REF", raising=False)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/ci")
+    monkeypatch.setenv("GITHUB_SHA", "cafef00d")
+
+    git = emit._resolve_git({"workspace_roots": [str(isolated)]}, state.ConversationState())
+
+    assert git == ("acme/ci", "cafef00d")
+
+
+def test_git_ref_follows_new_commit(fake_traceroot, checkout):
+    """The agent commits mid-conversation: the next turn must carry the new commit."""
+    st = state.ConversationState(git_repo="acme/app", git_ref=OLD_SHA)
+
+    git = emit._resolve_git(checkout, st)
+
+    assert git == ("acme/app", NEW_SHA)
+
+
+def test_git_ref_read_when_only_repo_known(fake_traceroot, checkout):
+    """A conversation that knew the repo but not the commit still looks the commit up."""
+    st = state.ConversationState(git_repo="acme/app", git_ref=None)
+
+    git = emit._resolve_git(checkout, st)
+
+    assert git == ("acme/app", NEW_SHA)
+
+
+def test_resolve_git_with_real_traceroot(tmp_path, monkeypatch):
+    """Runs the installed traceroot, so a renamed helper fails here instead of dropping git info."""
+    import subprocess
+
+    monkeypatch.delenv("TRACEROOT_GIT_REPO", raising=False)
+    monkeypatch.delenv("TRACEROOT_GIT_REF", raising=False)
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("remote", "add", "origin", "https://github.com/acme/widgets.git")
+    git("commit", "-q", "--allow-empty", "-m", "init")
+    sha = git("rev-parse", "HEAD")
+
+    repo, ref = emit._resolve_git({"workspace_roots": [str(tmp_path)]}, state.ConversationState())
+
+    assert (repo, ref) == ("acme/widgets", sha)

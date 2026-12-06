@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [{ "command": "python3 \"${CURSOR_PLUGIN_ROOT}/hooks/traceroot_hook.py\"", "timeout": 5 }],
+    "postToolUse":        [{ "command": "python3 \"${CURSOR_PLUGIN_ROOT}/hooks/traceroot_hook.py\"", "timeout": 5 }],
+    "postToolUseFailure": [{ "command": "python3 \"${CURSOR_PLUGIN_ROOT}/hooks/traceroot_hook.py\"", "timeout": 5 }],
+    "afterAgentResponse": [{ "command": "python3 \"${CURSOR_PLUGIN_ROOT}/hooks/traceroot_hook.py\"", "timeout": 5 }],
+    "stop": [{
+      "command": "uv run --quiet --script \"${CURSOR_PLUGIN_ROOT}/hooks/traceroot_hook.py\" || python3 \"${CURSOR_PLUGIN_ROOT}/hooks/traceroot_hook.py\"",
+      "timeout": 30
+    }]
+  }
+}

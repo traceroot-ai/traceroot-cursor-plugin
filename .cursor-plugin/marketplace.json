@@ -1,0 +1,15 @@
+{
+  "name": "traceroot-cursor-plugin",
+  "owner": { "name": "traceroot" },
+  "metadata": {
+    "description": "traceroot observability for Cursor agent turns.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "traceroot-observability",
+      "source": "./",
+      "description": "Trace every Cursor agent turn to traceroot: prompt, model steps, tool calls and results."
+    }
+  ]
+}

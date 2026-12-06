@@ -1,0 +1,7 @@
+{
+  "name": "traceroot-observability",
+  "version": "0.1.0",
+  "description": "Trace every Cursor agent turn to traceroot: prompt, model steps, tool calls and results.",
+  "author": { "name": "traceroot" },
+  "hooks": "hooks/hooks.json"
+}

@@ -1,0 +1,1165 @@
+import fcntl
+import hashlib
+import json
+import subprocess
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from opentelemetry.sdk.trace.export import SpanExportResult
+from opentelemetry.trace import StatusCode
+
+from traceroot_cursor import config, emit, spans, state
+
+FIXTURE = Path(__file__).parent / "fixtures" / "two-turn" / "transcript.jsonl"
+CID = "c1"
+FINAL_TEXT = "It printed hello. The folder has main.py."
+REAL_WARM = emit._warm_uv  # the `isolated` fixture stubs emit._warm_uv; keep the real one
+HOOK_SCRIPT = str(Path(emit.__file__).parents[1] / "hooks" / "traceroot_hook.py")
+
+
+@pytest.fixture(autouse=True)
+def _setup(isolated, exporter):
+    return None
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Every hook gets a ts_ns 1 ms after the last one, so event order is known."""
+    now = [time.time_ns()]
+
+    def tick():
+        now[0] += 1_000_000
+        return now[0]
+
+    monkeypatch.setattr(
+        emit, "time", SimpleNamespace(time_ns=tick, monotonic=time.monotonic, sleep=time.sleep)
+    )
+    return now
+
+
+def prompt(gid, text="Run it and list the folder."):
+    return {
+        "hook_event_name": "beforeSubmitPrompt",
+        "conversation_id": CID,
+        "generation_id": gid,
+        "prompt": text,
+    }
+
+
+def shell(gid, event="postToolUse", output="hello"):
+    payload = {
+        "hook_event_name": event,
+        "conversation_id": CID,
+        "generation_id": gid,
+        "tool_name": "Shell",
+        "tool_input": {"command": "python main.py"},
+        "tool_use_id": "t1",
+        "duration": 50,
+    }
+    if event == "postToolUseFailure":
+        payload["error_message"] = output
+    else:
+        payload["tool_output"] = output
+    return payload
+
+
+def glob(gid):
+    return {
+        "hook_event_name": "postToolUse",
+        "conversation_id": CID,
+        "generation_id": gid,
+        "tool_name": "Glob",
+        "tool_input": {"glob_pattern": "*"},
+        "tool_output": "main.py",
+        "tool_use_id": "t2",
+        "duration": 20,
+    }
+
+
+def final(gid, text=FINAL_TEXT):
+    return {
+        "hook_event_name": "afterAgentResponse",
+        "conversation_id": CID,
+        "generation_id": gid,
+        "text": text,
+    }
+
+
+def stop(gid, **extra):
+    return {"hook_event_name": "stop", "conversation_id": CID, "generation_id": gid, **extra}
+
+
+def record_turn(gid="g2", shell_event="postToolUse"):
+    emit.dispatch(prompt(gid))
+    emit.dispatch(shell(gid, event=shell_event))
+    emit.dispatch(glob(gid))
+    emit.dispatch(final(gid))
+
+
+def kind(s):
+    return s.attributes.get(spans.OI["KIND"])
+
+
+def by_kind(exp, k):
+    return [s for s in exp.get_finished_spans() if kind(s) == k]
+
+
+@pytest.fixture
+def sent(exporter, clock):
+    """A full recorded turn, then its stop with the two-turn transcript."""
+    record_turn()
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
+    return exporter.get_finished_spans()
+
+
+def test_full_turn_sends_one_agent_two_llm_and_two_tool_spans(sent):
+    kinds = [kind(s) for s in sent]
+    assert kinds.count("AGENT") == 1
+    assert kinds.count("LLM") == 2
+    assert kinds.count("TOOL") == 2
+
+
+def test_full_turn_agent_span_has_prompt_in_and_final_answer_out(exporter, sent):
+    agent = by_kind(exporter, "AGENT")[0]
+    assert agent.attributes["input.value"] == "Run it and list the folder."
+    assert agent.attributes["output.value"] == FINAL_TEXT
+
+
+def test_full_turn_shell_tool_span_has_output_and_call_id(exporter, sent):
+    shell_span = next(s for s in by_kind(exporter, "TOOL") if s.name == "Shell")
+    assert shell_span.attributes["output.value"] == "hello"
+    assert shell_span.attributes["gen_ai.tool.call.id"] == "t1"
+
+
+def test_full_turn_tool_spans_nest_under_first_llm_span(exporter, sent):
+    llms = sorted(by_kind(exporter, "LLM"), key=lambda s: s.start_time)
+    for tool in by_kind(exporter, "TOOL"):
+        assert tool.parent.span_id == llms[0].context.span_id
+
+
+def test_full_turn_llm_spans_use_model_name(exporter, sent):
+    assert {s.name for s in by_kind(exporter, "LLM")} == {"gpt-5"}
+
+
+def test_no_span_has_token_count_attribute(sent):
+    for s in sent:
+        assert not any("token_count" in key for key in s.attributes)
+
+
+def test_no_span_ends_before_it_starts_and_children_fit_in_root(exporter, sent):
+    for s in sent:
+        assert s.end_time >= s.start_time
+    root = by_kind(exporter, "AGENT")[0]
+    for s in sent:
+        if s is not root:
+            assert s.start_time >= root.start_time
+            assert s.end_time <= root.end_time
+
+
+def test_second_stop_with_same_generation_id_sends_nothing_new(exporter, sent):
+    before = len(exporter.get_finished_spans())
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
+    assert len(exporter.get_finished_spans()) == before
+
+
+def test_events_from_other_generation_stay_after_stop(exporter, clock):
+    emit.dispatch(prompt("g1", "older question"))
+    emit.dispatch(shell("g1"))
+    record_turn("g2")
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
+    left = state.read_events(CID)
+    assert len(left) == 2
+    assert all(e["generation_id"] == "g1" for e in left)
+
+
+def test_tool_failure_marks_tool_span_error(exporter, clock):
+    record_turn("g2", shell_event="postToolUseFailure")
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
+    shell_span = next(s for s in by_kind(exporter, "TOOL") if s.name == "Shell")
+    assert shell_span.status.status_code == StatusCode.ERROR
+
+
+def test_stop_with_error_status_marks_root_span_error(exporter, clock):
+    record_turn("g2")
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="error", model="gpt-5"))
+    assert by_kind(exporter, "AGENT")[0].status.status_code == StatusCode.ERROR
+
+
+def test_without_api_key_record_writes_nothing_and_stop_sends_nothing(exporter, clock, monkeypatch):
+    monkeypatch.delenv("TRACEROOT_API_KEY")
+    record_turn("g2")
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
+    assert not (state.STATE_ROOT / CID / "events.jsonl").exists()
+    assert exporter.get_finished_spans() == ()
+
+
+def test_without_transcript_path_builds_trace_from_events_alone(exporter, clock):
+    record_turn("g2")
+    emit.dispatch(stop("g2", status="completed", model="gpt-5"))
+    assert len(by_kind(exporter, "AGENT")) == 1
+    assert len(by_kind(exporter, "LLM")) == 1
+    assert len(by_kind(exporter, "TOOL")) == 2
+
+
+def test_stop_waits_for_final_transcript_lines(exporter, clock, isolated):
+    lines = FIXTURE.read_text().splitlines()
+    partial = isolated / "partial.jsonl"
+    partial.write_text("\n".join(lines[:6]) + "\n")  # no final answer, no turn_ended yet
+
+    def finish():
+        with partial.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines[6:]) + "\n")
+
+    record_turn("g2")
+    timer = threading.Timer(0.1, finish)
+    timer.start()
+    try:
+        emit.dispatch(stop("g2", transcript_path=str(partial), status="completed", model="gpt-5"))
+    finally:
+        timer.join()
+    agent = by_kind(exporter, "AGENT")[0]
+    assert agent.attributes["output.value"] == FINAL_TEXT
+    # Only the settled transcript has the second assistant step, so this proves the wait.
+    assert len(by_kind(exporter, "LLM")) == 2
+
+
+def test_dispatch_returns_cursor_reply_for_each_event_kind(exporter, clock):
+    assert emit.dispatch(prompt("g2")) == {"continue": True}
+    assert emit.dispatch(stop("g2")) == {}
+
+
+def test_events_of_a_turn_without_stop_do_not_leak_into_next_turn(exporter, clock):
+    emit.dispatch(shell("g1"))  # turn g1 ran a tool, but its stop never came
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed"))
+    outputs = [
+        s.attributes.get("output.value")
+        for s in exporter.get_finished_spans()
+        if s.attributes.get("openinference.span.kind") == "TOOL"
+    ]
+    assert "hello" not in outputs
+    assert [e["generation_id"] for e in state.read_events(CID)] == ["g1"]
+
+
+def test_without_generation_id_older_turn_does_not_merge_in(exporter, clock):
+    emit.dispatch(prompt(None, "old question"))
+    emit.dispatch(shell(None))  # this turn's stop never came
+    emit.dispatch(prompt(None))
+    emit.dispatch(glob(None))
+    emit.dispatch(final(None))
+    emit.dispatch(stop(None, status="completed"))
+    assert [s.name for s in by_kind(exporter, "TOOL")] == ["Glob"]
+    agent = by_kind(exporter, "AGENT")[0]
+    assert agent.attributes["input.value"] == "Run it and list the folder."
+
+
+def test_next_prompt_does_not_wait_for_stop_transcript_poll(exporter, clock, isolated):
+    # Transcript lacks this turn's prompt, so stop polls for the full settle time.
+    stale = write_lines(isolated / "stale.jsonl", FIXTURE.read_text().splitlines()[:4])
+    record_turn("g2")
+    th = threading.Thread(
+        target=emit.dispatch, args=(stop("g2", transcript_path=str(stale), status="completed"),)
+    )
+    th.start()
+    try:
+        time.sleep(0.2)
+        t0 = time.monotonic()
+        emit.dispatch(prompt("g3", "next question"))
+        waited = time.monotonic() - t0
+    finally:
+        th.join()
+    assert waited < 0.5
+    assert [e["generation_id"] for e in state.read_events(CID)] == ["g3"]
+
+
+# Stop can fire before Cursor writes this turn's user line. The transcript then
+# ends with the previous, finished turn, which must never be sent as this one.
+
+
+def write_lines(path, lines):
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+@pytest.fixture
+def stale(isolated):
+    """A transcript that holds only turn 1, already ended."""
+    return write_lines(isolated / "stale.jsonl", FIXTURE.read_text().splitlines()[:4])
+
+
+def test_stale_transcript_traces_this_prompt(exporter, clock, stale):
+    """Sending turn 1 here would show the wrong question under turn 2's id."""
+    record_turn("g2")
+
+    emit.dispatch(stop("g2", transcript_path=str(stale), status="completed", model="gpt-5"))
+
+    agent = by_kind(exporter, "AGENT")[0]
+    assert (agent.attributes["input.value"], agent.attributes["output.value"]) == (
+        "Run it and list the folder.",
+        FINAL_TEXT,
+    )
+
+
+def test_stale_transcript_keeps_tool_outputs(exporter, clock, stale):
+    """Turn 2's key is marked sent, so its tool results get no second chance."""
+    record_turn("g2")
+
+    emit.dispatch(stop("g2", transcript_path=str(stale), status="completed", model="gpt-5"))
+
+    tools = {s.name: s.attributes.get("output.value") for s in by_kind(exporter, "TOOL")}
+    assert tools == {"Shell": "hello", "Glob": "main.py"}
+
+
+def test_stop_waits_for_prompt_line(exporter, clock, stale):
+    """A transcript that catches up within the wait gives the full step structure."""
+    rest = FIXTURE.read_text().splitlines()[4:]
+
+    def catch_up():
+        with stale.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(rest) + "\n")
+
+    record_turn("g2")
+    timer = threading.Timer(0.1, catch_up)
+    timer.start()
+    try:
+        emit.dispatch(stop("g2", transcript_path=str(stale), status="completed", model="gpt-5"))
+    finally:
+        timer.join()
+
+    # A turn built from hook events alone has one LLM step; the transcript has two.
+    assert len(by_kind(exporter, "LLM")) == 2
+
+
+def test_repeated_prompt_not_resent(exporter, clock, stale):
+    """A second "continue" matches the old turn's text, so the index has to tell them apart."""
+    first = "What does main.py print?"
+    emit.dispatch(prompt("g1", first))
+    emit.dispatch(final("g1", "It prints hello."))
+    emit.dispatch(stop("g1", transcript_path=str(stale), status="completed", model="gpt-5"))
+    emit.dispatch(prompt("g2", first))
+    emit.dispatch(shell("g2"))
+    emit.dispatch(final("g2", "It printed hello."))
+
+    emit.dispatch(stop("g2", transcript_path=str(stale), status="completed", model="gpt-5"))
+
+    assert sorted(s.name for s in by_kind(exporter, "TOOL")) == ["Read", "Shell"]
+
+
+def test_prompt_match_ignores_whitespace(exporter, clock):
+    """The transcript re-wraps the prompt; a strict compare would drop to events only."""
+    emit.dispatch(prompt("g2", "  Run it and\nlist   the folder.\n"))
+    emit.dispatch(shell("g2"))
+    emit.dispatch(glob("g2"))
+    emit.dispatch(final("g2"))
+
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
+
+    assert len(by_kind(exporter, "LLM")) == 2
+
+
+def test_truncated_prompt_still_matches(exporter, clock, isolated, monkeypatch):
+    """A prompt past max_chars is cut in the middle before it is recorded."""
+    monkeypatch.setenv("TRACEROOT_PLUGIN_MAX_CHARS", "300")
+    long_prompt = "Explain this. " + "x" * 1000
+    lines = FIXTURE.read_text().splitlines()
+    user = json.loads(lines[4])
+    user["message"]["content"][0]["text"] = f"<user_query>\n{long_prompt}\n</user_query>"
+    path = write_lines(isolated / "long.jsonl", [*lines[:4], json.dumps(user), *lines[5:]])
+    emit.dispatch(prompt("g2", long_prompt))
+    emit.dispatch(final("g2"))
+
+    emit.dispatch(stop("g2", transcript_path=str(path), status="completed", model="gpt-5"))
+
+    assert len(by_kind(exporter, "LLM")) == 2
+
+
+def test_shorter_prompt_does_not_match(exporter, clock):
+    """A prompt that only starts the transcript's prompt is a different question."""
+    emit.dispatch(prompt("g2", "Run it"))
+    emit.dispatch(final("g2"))
+
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
+
+    assert by_kind(exporter, "AGENT")[0].attributes["input.value"] == "Run it"
+
+
+# Payload shapes from Cursor's hooks docs (cursor.com/docs/hooks) and from real
+# transcripts: tool_output is a JSON string, failures carry failure_type, stop
+# status can be "aborted", model_id is the current model name, and older Cursor
+# builds write no turn_ended lines.
+
+
+@pytest.fixture
+def no_markers(isolated):
+    """The two-turn transcript as an older Cursor build writes it."""
+    lines = [ln for ln in FIXTURE.read_text().splitlines() if "turn_ended" not in ln]
+    return write_lines(isolated / "no-markers.jsonl", lines)
+
+
+def test_json_string_tool_output_sent_as_is(exporter, clock):
+    """Cursor already sends tool_output as a JSON string; encoding it again adds escapes."""
+    raw = '{"output":"hello\\n","exitCode":0}'
+    emit.dispatch(prompt("g2"))
+    emit.dispatch(shell("g2", output=raw))
+    emit.dispatch(glob("g2"))
+    emit.dispatch(final("g2"))
+
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed"))
+
+    shell_span = next(s for s in by_kind(exporter, "TOOL") if s.name == "Shell")
+    assert shell_span.attributes["output.value"] == raw
+
+
+def test_failure_type_in_error_status(exporter, clock):
+    """A timed-out tool and a denied tool need different fixes, so the reason must show."""
+    emit.dispatch(prompt("g2"))
+    failure = shell("g2", event="postToolUseFailure", output="Command timed out after 30s")
+    emit.dispatch({**failure, "failure_type": "timeout", "is_interrupt": False})
+    emit.dispatch(glob("g2"))
+    emit.dispatch(final("g2"))
+
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed"))
+
+    shell_span = next(s for s in by_kind(exporter, "TOOL") if s.name == "Shell")
+    assert (shell_span.status.status_code, shell_span.status.description) == (
+        StatusCode.ERROR,
+        "timeout: Command timed out after 30s",
+    )
+
+
+def test_aborted_stop_not_error(exporter, clock):
+    """The user pressing stop is not a failure of the agent."""
+    record_turn("g2")
+
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="aborted"))
+
+    root = by_kind(exporter, "AGENT")[0]
+    assert (root.status.status_code, root.attributes["cursor.turn.status"]) == (
+        StatusCode.UNSET,
+        "aborted",
+    )
+
+
+def test_model_id_wins_over_legacy_model(exporter, clock):
+    """`model` is a legacy slug; `model_id` names the model that actually ran."""
+    record_turn("g2")
+
+    emit.dispatch(
+        stop(
+            "g2",
+            transcript_path=str(FIXTURE),
+            status="completed",
+            model="gpt-5",
+            model_id="gpt-5.1-codex",
+        )
+    )
+
+    assert {s.name for s in by_kind(exporter, "LLM")} == {"gpt-5.1-codex"}
+
+
+def test_no_markers_final_text_ends_wait(exporter, clock, monkeypatch, no_markers):
+    """Without turn_ended lines, the final answer is the only sign the turn is done.
+
+    Missing that sign makes every stop on older Cursor builds wait the full timeout.
+    """
+    monkeypatch.setattr(emit, "_SETTLE_TIMEOUT_S", 5.0)
+    record_turn("g2")
+    started = time.monotonic()
+
+    emit.dispatch(stop("g2", transcript_path=str(no_markers), status="completed"))
+
+    # The fast path takes milliseconds; the gap to the 5 s timeout leaves room for slow CI.
+    assert time.monotonic() - started < 1.0
+
+
+def test_no_markers_no_text_sends_transcript(exporter, clock, no_markers):
+    """With no markers and no response text, the transcript is still used."""
+    emit.dispatch(prompt("g2"))
+    emit.dispatch(shell("g2"))
+
+    emit.dispatch(stop("g2", transcript_path=str(no_markers), status="completed"))
+
+    assert len(by_kind(exporter, "LLM")) == 2
+
+
+def test_patch_text_input_sent_as_is(exporter, clock, isolated):
+    """ApplyPatch input is patch text in real transcripts, not an object."""
+    patch = (
+        "*** Begin Patch\n*** Update File: main.py\n-print('hi')\n+print('hello')\n*** End Patch"
+    )
+    user = json.loads(FIXTURE.read_text().splitlines()[4])
+    step = {
+        "role": "assistant",
+        "message": {
+            "content": [
+                {"type": "tool_use", "name": "ApplyPatch", "input": patch},
+            ]
+        },
+    }
+    done = {"role": "assistant", "message": {"content": [{"type": "text", "text": "Patched."}]}}
+    path = write_lines(isolated / "patch.jsonl", [json.dumps(r) for r in (user, step, done)])
+    emit.dispatch(prompt("g2"))
+    emit.dispatch(
+        {
+            "hook_event_name": "postToolUse",
+            "conversation_id": CID,
+            "generation_id": "g2",
+            "tool_name": "ApplyPatch",
+            "tool_input": patch,
+            "tool_output": "Applied.",
+            "tool_use_id": "t9",
+            "duration": 10,
+        }
+    )
+    emit.dispatch(final("g2", "Patched."))
+
+    emit.dispatch(stop("g2", transcript_path=str(path), status="completed"))
+
+    tool = by_kind(exporter, "TOOL")[0]
+    assert (tool.attributes["input.value"], tool.attributes["output.value"]) == (patch, "Applied.")
+
+
+def test_unknown_hook_records_nothing(exporter, clock):
+    """subagentStop is documented but not traced yet; it must not touch saved events."""
+    reply = emit.dispatch(
+        {"hook_event_name": "subagentStop", "conversation_id": CID, "generation_id": "g2"}
+    )
+
+    assert (reply, state.read_events(CID)) == ({}, [])
+
+
+# ---------------------------------------------------------------------------
+# Failed sends: a turn the server did not accept is kept and sent again
+# ---------------------------------------------------------------------------
+
+
+def events_turn(gid, text):
+    """One turn with no transcript: prompt, final answer, stop."""
+    emit.dispatch(prompt(gid, text))
+    emit.dispatch(final(gid, f"answer to {text}"))
+    emit.dispatch(stop(gid, status="completed"))
+
+
+def root_inputs(batch):
+    return [s.attributes[spans.OI["INPUT"]] for s in batch if kind(s) == "AGENT"]
+
+
+def test_failed_send_resent_next_stop(exporter, clock):
+    """Wi-Fi drops at stop: the turn must reach the server on a later stop, not vanish."""
+    exporter.answer = SpanExportResult.FAILURE
+    events_turn("g1", "first")
+    exporter.answer = SpanExportResult.SUCCESS
+
+    events_turn("g2", "second")
+
+    assert root_inputs(exporter.get_finished_spans()) == ["second", "first"]
+
+
+def test_raising_send_resent_next_stop(exporter, clock):
+    """A connection error inside the exporter must keep the turn, like a failed answer."""
+    exporter.raises = ConnectionError("network is unreachable")
+    events_turn("g1", "first")
+    exporter.raises = None
+
+    events_turn("g2", "second")
+
+    assert root_inputs(exporter.get_finished_spans()) == ["second", "first"]
+
+
+def test_hung_send_resent_next_stop(exporter, clock, monkeypatch):
+    """A post that never answers (DNS stall) must give up and keep the turn."""
+    monkeypatch.setattr(emit, "_SEND_TIMEOUT_S", 0.05)
+    release = threading.Event()
+    real_export = exporter.export
+    monkeypatch.setattr(exporter, "export", lambda s: release.wait())
+    events_turn("g1", "first")
+    monkeypatch.setattr(exporter, "export", real_export)
+
+    events_turn("g2", "second")
+
+    release.set()
+    assert root_inputs(exporter.get_finished_spans()) == ["second", "first"]
+
+
+def test_resend_keeps_span_ids(exporter, clock):
+    """Same ids on resend: the server upserts by id, so a resend never duplicates."""
+    exporter.answer = SpanExportResult.FAILURE
+    events_turn("g1", "first")
+    failed = {(s.context.trace_id, s.context.span_id) for s in exporter.attempts[0]}
+    exporter.answer = SpanExportResult.SUCCESS
+
+    events_turn("g2", "second")
+
+    resent = {
+        (s.context.trace_id, s.context.span_id)
+        for s in exporter.get_finished_spans()
+        if s.context.trace_id == next(iter(failed))[0]
+    }
+    assert resent == failed
+
+
+def test_turns_get_distinct_trace_ids(exporter, clock):
+    """Seeded ids must still differ per turn, or two turns would overwrite each other."""
+    events_turn("g1", "first")
+    events_turn("g2", "second")
+
+    roots = by_kind(exporter, "AGENT")
+    assert len({s.context.trace_id for s in roots}) == 2
+
+
+def test_accepted_turn_not_resent(exporter, clock):
+    events_turn("g1", "first")
+
+    events_turn("g2", "second")
+
+    assert [root_inputs(batch) for batch in exporter.attempts] == [["first"], ["second"]]
+
+
+def test_offline_stop_tries_once(exporter, clock):
+    """Offline: one failed post per stop, not one per stored turn."""
+    exporter.answer = SpanExportResult.FAILURE
+    events_turn("g1", "first")
+    events_turn("g2", "second")
+
+    events_turn("g3", "third")
+
+    assert [root_inputs(batch) for batch in exporter.attempts] == [
+        ["first"],
+        ["second"],
+        ["third"],
+    ]
+
+
+def test_retry_cap_per_stop(exporter, clock, monkeypatch):
+    """A long offline spell must not make one stop outlast the hook's 30s timeout."""
+    monkeypatch.setattr(emit, "_RETRY_PER_STOP", 2)
+    exporter.answer = SpanExportResult.FAILURE
+    for n in range(3):
+        events_turn(f"g{n}", f"old {n}")
+    exporter.answer = SpanExportResult.SUCCESS
+
+    events_turn("g9", "now")
+    first_stop = root_inputs(exporter.get_finished_spans())
+    emit.dispatch(stop("g9"))
+
+    assert first_stop == ["now", "old 0", "old 1"]
+    assert root_inputs(exporter.get_finished_spans())[3:] == ["old 2"]
+
+
+def test_other_conversation_turn_resent(exporter, clock):
+    """The last turn of a closed conversation still goes out on a stop elsewhere."""
+    exporter.answer = SpanExportResult.FAILURE
+    events_turn("g1", "first")
+    exporter.answer = SpanExportResult.SUCCESS
+
+    emit.dispatch({**prompt("h1", "elsewhere"), "conversation_id": "c2"})
+    emit.dispatch({**stop("h1"), "conversation_id": "c2"})
+
+    assert root_inputs(exporter.get_finished_spans()) == ["elsewhere", "first"]
+
+
+def test_exporter_closed_after_each_send(exporter, clock):
+    exporter.raises = ConnectionError("network is unreachable")
+    events_turn("g1", "first")
+    exporter.raises = None
+    events_turn("g2", "second")
+
+    assert exporter.open == 0
+
+
+def test_spans_carry_tree_paths(exporter, sent):
+    """The backend places each span in the tree from these paths."""
+    root = by_kind(exporter, "AGENT")[0]
+    llm = by_kind(exporter, "LLM")[0]
+    tool = next(s for s in by_kind(exporter, "TOOL") if s.name == "Shell")
+    hexid = lambda s: format(s.context.span_id, "016x")  # noqa: E731
+
+    assert (
+        tuple(tool.attributes["traceroot.span.path"]),
+        tuple(tool.attributes["traceroot.span.ids_path"]),
+    ) == (("Cursor Turn", "gpt-5", "Shell"), (hexid(root), hexid(llm)))
+
+
+def test_git_on_every_span(sent):
+    assert {
+        (s.attributes["traceroot.git.repo"], s.attributes["traceroot.git.ref"]) for s in sent
+    } == {("o/r", "abc")}
+
+
+def test_repeat_stop_keeps_pending_turn(exporter, clock):
+    """A second stop for an unsent turn has no events left; it must not replace the full copy."""
+    exporter.answer = SpanExportResult.FAILURE
+    record_turn()
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed"))
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed"))
+    exporter.answer = SpanExportResult.SUCCESS
+
+    events_turn("g3", "next")
+
+    shell_outputs = [
+        s.attributes[spans.OI["OUTPUT"]] for s in exporter.get_finished_spans() if s.name == "Shell"
+    ]
+    assert shell_outputs == ["hello"]
+
+
+def test_rejected_turn_does_not_block_others(exporter, clock, monkeypatch):
+    """A turn the server always refuses (too large) must not hold back the turns behind it."""
+    real_export = exporter.export
+
+    def export(batch):
+        if "huge" in root_inputs(batch):
+            exporter.attempts.append(list(batch))
+            return SpanExportResult.FAILURE
+        return real_export(batch)
+
+    monkeypatch.setattr(exporter, "export", export)
+    events_turn("g1", "huge")
+    exporter.answer = SpanExportResult.FAILURE
+    events_turn("g2", "lost")
+    exporter.answer = SpanExportResult.SUCCESS
+
+    events_turn("g3", "now")
+    events_turn("g4", "next")
+
+    assert root_inputs(exporter.get_finished_spans()) == ["now", "next", "lost"]
+
+
+def test_broken_record_does_not_block_others(exporter, clock):
+    """A pending file that cannot be rebuilt must not stop the hook or block other turns."""
+    cfg = config.load_config()
+    with state.conversation_lock("c9"):
+        state.save_pending(
+            "c9",
+            "bad",
+            {"conversation_id": "c9", "key": "bad", "stop_ns": clock[0], "dest": emit._dest(cfg)},
+        )
+    exporter.answer = SpanExportResult.FAILURE
+    events_turn("g1", "lost")
+    exporter.answer = SpanExportResult.SUCCESS
+
+    events_turn("g2", "now")
+    events_turn("g3", "next")
+
+    assert root_inputs(exporter.get_finished_spans()) == ["now", "next", "lost"]
+
+
+def test_other_api_key_turn_not_resent(exporter, clock, monkeypatch):
+    """A turn stored under one project's key must never be sent with another project's key."""
+    exporter.answer = SpanExportResult.FAILURE
+    events_turn("g1", "project x")
+    exporter.answer = SpanExportResult.SUCCESS
+    monkeypatch.setenv("TRACEROOT_API_KEY", "other-key")
+
+    events_turn("g2", "project y")
+
+    assert root_inputs(exporter.get_finished_spans()) == ["project y"]
+
+
+def test_out_of_time_skips_retries(exporter, clock, monkeypatch):
+    """Near the hook timeout, this turn still goes out and older ones wait."""
+    exporter.answer = SpanExportResult.FAILURE
+    events_turn("g1", "old")
+    exporter.answer = SpanExportResult.SUCCESS
+    monkeypatch.setattr(emit, "_STOP_BUDGET_S", 0.0)
+
+    events_turn("g2", "now")
+
+    assert (
+        root_inputs(exporter.get_finished_spans()),
+        [r["key"] for r in state.list_pending()],
+    ) == (
+        ["now"],
+        ["g1"],
+    )
+
+
+@pytest.mark.parametrize("where", ["env", "file"])
+def test_disabled_sends_nothing(exporter, clock, monkeypatch, where):
+    """TRACEROOT_ENABLED=false is how a user keeps a private repo out of traceroot."""
+    if where == "env":
+        monkeypatch.setenv("TRACEROOT_ENABLED", "false")
+    else:
+        config.CONFIG_FILE.write_text('{"enabled": false}')
+
+    events_turn("g1", "secret")
+
+    assert (exporter.attempts, state.read_events(CID), state.list_pending()) == ([], [], [])
+
+
+# ---------------------------------------------------------------------------
+# Regressions: sent-turn marker, late events, long answers, uv warm-up
+# ---------------------------------------------------------------------------
+
+
+def transcript(path, *turns):
+    """Write turns of (prompt, answer, ended) as Cursor lines. An answer of None has no reply yet."""
+    lines = []
+    for text, answer, ended in turns:
+        query = f"<user_query>\n{text}\n</user_query>"
+        lines.append({"role": "user", "message": {"content": [{"type": "text", "text": query}]}})
+        if answer is not None:
+            reply = {"content": [{"type": "text", "text": answer}]}
+            lines.append({"role": "assistant", "message": reply})
+        if ended:
+            lines.append({"type": "turn_ended", "status": "success"})
+    return write_lines(path, [json.dumps(ln) for ln in lines])
+
+
+def llm_outputs(exp):
+    return [s.attributes.get("output.value") for s in by_kind(exp, "LLM")]
+
+
+def test_lagging_transcript_twice_keeps_turns_apart(exporter, clock, isolated):
+    """ "continue" three times with a slow transcript: turn C must not reuse turn B's steps."""
+    path = isolated / "t.jsonl"
+    done = {"transcript_path": str(path), "status": "completed", "model": "gpt-5"}
+    emit.dispatch(prompt("gA", "continue"))
+    emit.dispatch(final("gA", "answer A"))
+    transcript(path, ("continue", "answer A", True))
+    emit.dispatch(stop("gA", **done))
+    emit.dispatch(prompt("gB", "continue"))
+    emit.dispatch(final("gB", "answer B"))
+    emit.dispatch(stop("gB", **done))  # transcript still ends with turn A
+    transcript(path, ("continue", "answer A", True), ("continue", "answer B", True))
+    emit.dispatch(prompt("gC", "continue"))
+    emit.dispatch(final("gC", "answer C"))
+
+    emit.dispatch(stop("gC", **done))  # transcript has B's line but not C's
+
+    assert [s.attributes[spans.OI["OUTPUT"]] for s in by_kind(exporter, "AGENT")] == [
+        "answer A",
+        "answer B",
+        "answer C",
+    ]
+    assert sorted(llm_outputs(exporter)) == ["answer A", "answer B", "answer C"]
+
+
+def test_transcript_lagging_two_turns_does_not_resend_first(exporter, clock, isolated):
+    """ "continue" three times while the transcript still ends at A: C must not send A's steps."""
+    path = transcript(isolated / "t.jsonl", ("continue", "answer A", True))
+    done = {"transcript_path": str(path), "status": "completed", "model": "gpt-5"}
+    for gid in ("gA", "gB", "gC"):
+        emit.dispatch(prompt(gid, "continue"))
+        emit.dispatch(final(gid, f"answer {gid[1]}"))
+        emit.dispatch(stop(gid, **done))
+
+    assert [s.attributes[spans.OI["OUTPUT"]] for s in by_kind(exporter, "AGENT")] == [
+        "answer A",
+        "answer B",
+        "answer C",
+    ]
+
+
+def test_fallback_marker_moves_to_user_line_count(exporter, clock, isolated):
+    """A turn built from events past a sent turn marks the next index, so a rerun cannot reuse it."""
+    path = transcript(isolated / "t.jsonl", ("continue", "answer A", True))
+    emit.dispatch(prompt("gA", "continue"))
+    emit.dispatch(stop("gA", transcript_path=str(path)))
+    emit.dispatch(prompt("gB", "continue"))
+    emit.dispatch(final("gB", "answer B"))
+
+    emit.dispatch(stop("gB", transcript_path=str(path)))
+
+    assert state.load_state(CID).last_turn_index == 1
+
+
+def test_rewritten_transcript_turn_sent_from_transcript(exporter, clock, isolated):
+    """Cursor rewrote the transcript shorter: the turn still comes from it and the marker follows."""
+    state.save_state(CID, state.ConversationState(last_turn_index=9, last_turn_count=10))
+    path = transcript(
+        isolated / "t.jsonl",
+        ("one", "a1", True),
+        ("two", "a2", True),
+        ("three", "a3", True),
+        ("Run it and list the folder.", "from transcript", True),
+    )
+    record_turn("g2")
+
+    emit.dispatch(stop("g2", transcript_path=str(path), status="completed", model="gpt-5"))
+
+    # Built from events alone the LLM step would hold the response event's text instead.
+    assert llm_outputs(exporter) == ["from transcript"]
+
+
+def test_rewritten_transcript_resets_marker(exporter, clock, isolated):
+    """After a rewrite the marker must go down, or every later turn would look sent."""
+    state.save_state(CID, state.ConversationState(last_turn_index=9, last_turn_count=10))
+    path = transcript(
+        isolated / "t.jsonl",
+        ("one", "a1", True),
+        ("two", "a2", True),
+        ("three", "a3", True),
+        ("Run it and list the folder.", "from transcript", True),
+    )
+    record_turn("g2")
+
+    emit.dispatch(stop("g2", transcript_path=str(path), status="completed", model="gpt-5"))
+
+    assert state.load_state(CID).last_turn_index == 3
+
+
+def late_final(gid):
+    """The final answer lands after the stop hook started: its ts_ns is later than stop's."""
+    event = {"event": "afterAgentResponse", "ts_ns": time.time_ns() + 10**13, "generation_id": gid}
+    state.append_event(CID, {**event, "text": "late answer"})
+
+
+def test_late_event_with_generation_id_joins_turn(exporter, clock):
+    """Cursor can record the answer a moment after stop starts; the id says it is this turn's."""
+    emit.dispatch(prompt("g2"))
+    emit.dispatch(shell("g2"))
+    late_final("g2")
+
+    emit.dispatch(stop("g2", status="completed", model="gpt-5"))
+
+    assert by_kind(exporter, "AGENT")[0].attributes[spans.OI["OUTPUT"]] == "late answer"
+
+
+def test_late_event_with_generation_id_not_left_behind(exporter, clock):
+    """A late event of a sent turn left in events.jsonl would leak into the next stop."""
+    emit.dispatch(prompt("g2"))
+    late_final("g2")
+
+    emit.dispatch(stop("g2", status="completed", model="gpt-5"))
+
+    assert state.read_events(CID) == []
+
+
+def test_late_prompt_without_id_left_for_next_turn(exporter, clock):
+    """A next prompt with no generation_id, sent during this stop's wait, is the next turn's."""
+    emit.dispatch(prompt("g2"))
+    nxt = {"event": "beforeSubmitPrompt", "ts_ns": time.time_ns() + 10**13, "prompt": "next"}
+    state.append_event(CID, nxt)
+
+    emit.dispatch(stop("g2", status="completed", model="gpt-5"))
+
+    assert state.read_events(CID) == [nxt]
+
+
+def test_long_final_answer_ends_wait_early(exporter, clock, isolated, monkeypatch):
+    """The recorded answer is cut in the middle; without a head match every stop waits it out."""
+    monkeypatch.setenv("TRACEROOT_PLUGIN_MAX_CHARS", "40")
+    monkeypatch.setattr(emit, "_SETTLE_TIMEOUT_S", 1.5)
+    answer = "The answer is " + "x" * 200
+    path = transcript(isolated / "t.jsonl", ("q", answer, False))
+    emit.dispatch(prompt("g2", "q"))
+    emit.dispatch(final("g2", answer))
+    started = time.monotonic()
+
+    emit.dispatch(stop("g2", transcript_path=str(path), status="completed", model="gpt-5"))
+
+    assert time.monotonic() - started < 0.5
+    assert len(by_kind(exporter, "AGENT")) == 1
+
+
+@pytest.fixture
+def popen(monkeypatch):
+    """Records every Popen call. A test that reaches the real uv would fail here."""
+    calls = []
+
+    def fake(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(subprocess, "Popen", fake)
+    monkeypatch.setattr(emit, "_warm_uv", REAL_WARM)
+    return calls
+
+
+def test_first_prompt_spawns_uv_warmup_once(popen):
+    """The first run of uv downloads traceroot; doing that inside stop could pass Cursor's 30s."""
+    tag = hashlib.sha256(Path(HOOK_SCRIPT).read_bytes()).hexdigest()[:12]
+    done = str(state.STATE_ROOT / f".uv-warmed-{tag}")
+    script = 'uv run --quiet --script "$1" && touch "$2"'
+
+    emit.dispatch(prompt("g1"))
+    emit.dispatch(prompt("g2"))
+
+    assert popen == [
+        (
+            (["sh", "-c", script, "sh", HOOK_SCRIPT, done],),
+            {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "start_new_session": True,
+            },
+        )
+    ]
+
+
+def test_warmup_done_marker_waits_for_uv(popen):
+    """Only the shell writes the done marker, after uv succeeds; a failed warm-up must retry."""
+    emit.dispatch(prompt("g1"))
+
+    assert list(state.STATE_ROOT.glob(".uv-warmed-*")) == []
+
+
+def test_missing_uv_does_not_break_prompt_hook(popen, monkeypatch):
+    """A machine without uv still records the prompt and lets Cursor continue."""
+
+    def no_uv(*args, **kwargs):
+        raise FileNotFoundError("uv")
+
+    monkeypatch.setattr(subprocess, "Popen", no_uv)
+
+    reply = emit.dispatch(prompt("g1"))
+
+    assert (reply, [e["event"] for e in state.read_events(CID)]) == (
+        {"continue": True},
+        ["beforeSubmitPrompt"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Regressions: stuck fallback, large tool input, keys without an id, lock scope
+# ---------------------------------------------------------------------------
+
+
+def trace_llms(exp, root):
+    return [s for s in by_kind(exp, "LLM") if s.context.trace_id == root.context.trace_id]
+
+
+def test_predicted_line_that_never_lands_frees_the_slot(exporter, clock, stale):
+    """The user edited and resent turn 2, so its predicted line never came.
+
+    The old marker kept pointing at index 1, so every later turn was built from events too.
+    """
+    done = {"status": "completed", "model": "gpt-5"}
+    emit.dispatch(prompt("g1", "What does main.py print?"))
+    emit.dispatch(final("g1", "It prints hello."))
+    emit.dispatch(stop("g1", transcript_path=str(stale), **done))
+    emit.dispatch(prompt("g2", "second question"))
+    emit.dispatch(final("g2", "answer two"))
+    emit.dispatch(stop("g2", transcript_path=str(stale), **done))  # line 2 is not on disk
+    write_lines(stale, FIXTURE.read_text().splitlines())  # index 1 holds a different prompt
+    emit.dispatch(prompt("g3", "Run it and list the folder."))
+    emit.dispatch(final("g3"))
+
+    emit.dispatch(stop("g3", transcript_path=str(stale), **done))
+
+    # Built from events there would be one LLM step; the transcript turn has two.
+    assert len(trace_llms(exporter, by_kind(exporter, "AGENT")[-1])) == 2
+
+
+def test_predicted_line_arriving_late_is_not_resent(exporter, clock, isolated):
+    """A repeated prompt at the predicted index is the old line catching up, not a new turn."""
+    path = transcript(isolated / "t.jsonl", ("first", "answer A", True))
+    done = {"transcript_path": str(path), "status": "completed", "model": "gpt-5"}
+    emit.dispatch(prompt("gA", "first"))
+    emit.dispatch(final("gA", "answer A"))
+    emit.dispatch(stop("gA", **done))
+    emit.dispatch(prompt("gB", "again"))
+    emit.dispatch(final("gB", "answer B"))
+    emit.dispatch(stop("gB", **done))  # the line for "again" is not on disk yet
+    transcript(path, ("first", "answer A", True), ("again", "answer B", True))
+    emit.dispatch(prompt("gC", "again"))
+    emit.dispatch(final("gC", "answer C"))
+
+    emit.dispatch(stop("gC", **done))  # the disk still ends at B's line
+
+    assert llm_outputs(exporter)[-1] == "answer C"
+
+
+def two_big_shells(isolated):
+    """Two Shell calls whose inputs exceed max_chars, finished in reverse order."""
+    calls = {c: f"echo {c * 300}" for c in "ab"}
+    blocks = [
+        {"type": "tool_use", "name": "Shell", "input": {"command": cmd}} for cmd in calls.values()
+    ]
+    user = json.loads(FIXTURE.read_text().splitlines()[4])
+    lines = [
+        user,
+        {"role": "assistant", "message": {"content": blocks}},
+        {"role": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}},
+        {"type": "turn_ended", "status": "success"},
+    ]
+    path = write_lines(isolated / "big.jsonl", [json.dumps(ln) for ln in lines])
+    emit.dispatch(prompt("g2"))
+    for c in "ba":
+        event = {**shell("g2", output=f"out {c}"), "tool_input": {"command": calls[c]}}
+        emit.dispatch({**event, "tool_use_id": f"t-{c}"})
+    emit.dispatch(final("g2", "done"))
+    return path, calls
+
+
+def test_large_tool_input_stored_cut_with_hash(exporter, clock, isolated, monkeypatch):
+    """Write and ApplyPatch inputs hold whole files; the event keeps a cut copy and a hash."""
+    monkeypatch.setenv("TRACEROOT_PLUGIN_MAX_CHARS", "60")
+    _, calls = two_big_shells(isolated)
+
+    stored = [e for e in state.read_events(CID) if e["event"] == "postToolUse"]
+
+    digest = hashlib.sha256(json.dumps({"command": calls["b"]}, sort_keys=True).encode())
+    assert stored[0]["tool_input_hash"] == digest.hexdigest()
+    assert len(stored[0]["tool_input"]) < 120
+    assert "middle elided" in stored[0]["tool_input"]
+
+
+def test_large_tool_input_still_pairs_its_output(exporter, clock, isolated, monkeypatch):
+    """Without the hash the cut copy matches no call, and same-name calls get no output."""
+    monkeypatch.setenv("TRACEROOT_PLUGIN_MAX_CHARS", "60")
+    path, _ = two_big_shells(isolated)
+
+    emit.dispatch(stop("g2", transcript_path=str(path), status="completed", model="gpt-5"))
+
+    outputs = {
+        "a" if "aaa" in s.attributes["input.value"] else "b": s.attributes["output.value"]
+        for s in by_kind(exporter, "TOOL")
+    }
+    assert outputs == {"a": "out a", "b": "out b"}
+
+
+def test_no_generation_id_rewritten_index_sent_again(exporter, clock, isolated):
+    """After Cursor rewrites the transcript, index 1 can hold a new prompt; it is a new turn."""
+    path = isolated / "t.jsonl"
+    done = {"transcript_path": str(path), "status": "completed", "model": "gpt-5"}
+    turns = [("q0", "a0", True), ("old q1", "a1", True), ("q2", "a2", True)]
+    for n in (2, 3):
+        transcript(path, *turns[:n])
+        text, answer, _ = turns[n - 1]
+        emit.dispatch(prompt(None, text))
+        emit.dispatch(final(None, answer))
+        emit.dispatch(stop(None, **done))
+    transcript(path, ("q0", "a0", True), ("new q1", "a1 new", True))  # fewer lines than before
+    emit.dispatch(prompt(None, "new q1"))
+    emit.dispatch(final(None, "a1 new"))
+
+    emit.dispatch(stop(None, **done))
+
+    assert root_inputs(exporter.get_finished_spans()) == ["old q1", "q2", "new q1"]
+
+
+def test_no_generation_id_key_hashes_prompt(exporter, clock, isolated):
+    path = transcript(isolated / "t.jsonl", ("q0", "a0", True))
+    emit.dispatch(prompt(None, "q0"))
+    emit.dispatch(final(None, "a0"))
+
+    emit.dispatch(stop(None, transcript_path=str(path), status="completed"))
+
+    digest = hashlib.sha256(b"q0").hexdigest()[:8]
+    assert state.load_state(CID).emitted_keys == [f"turn-0-{digest}"]
+
+
+def test_git_lookup_runs_outside_conversation_lock(exporter, clock, monkeypatch):
+    """Importing traceroot is slow; the next prompt's hook waits on this lock for 5s."""
+    acquired = []
+
+    def resolve(payload, st):
+        with open(state.STATE_ROOT / CID / ".lock", "a+") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                acquired.append(False)
+            else:
+                acquired.append(True)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return ("o/r", "abc")
+
+    monkeypatch.setattr(emit, "_resolve_git", resolve)
+    record_turn("g2")
+
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
+
+    assert acquired == [True]

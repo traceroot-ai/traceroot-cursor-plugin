@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Lint, format, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # 3.11 is the oldest python3 the hooks support.
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Format
+        run: uv run ruff format --check .
+
+      - name: Test
+        run: uv run pytest -q
+
+      # Recording hooks run under bare python3, which is 3.9 on stock macOS.
+      - name: Recording hook runs on Python 3.9
+        env:
+          HOME: ${{ runner.temp }}/home
+        run: |
+          mkdir -p "$HOME/.cursor"
+          echo '{"api_key": "tr-ci"}' > "$HOME/.cursor/traceroot.json"
+          echo '{"hook_event_name":"postToolUse","conversation_id":"ci","tool_name":"Shell","tool_output":"x"}' \
+            | uv run --no-project --python 3.9 python hooks/traceroot_hook.py
+          grep -q '"tool_name": "Shell"' "$HOME/.cursor/state/traceroot/ci/events.jsonl"
