@@ -5,11 +5,15 @@ Recording hooks (fast, no traceroot import):
   afterAgentResponse, subagentStop
   -> append one event to the conversation's events.jsonl
 
+worker (started by the recording hooks, runs beside them):
+  -> send the finished steps of a turn that has been running for a while
+  -> send turns whose stop hook never came, and turns that failed to send
+
 stop hook:
   -> wait briefly for the transcript to finish the turn
   -> join transcript structure with this turn's events
   -> add the steps of every subagent the turn started (subagents.py)
-  -> store the turn as pending, then send it
+  -> store the turn as pending, then send what the worker has not sent, the root last
   -> mark it sent only when the server accepts it; a failed turn stays
      pending and the next stop (any conversation) sends it again
 
@@ -32,7 +36,7 @@ from . import state as _state
 from . import transcript as _t
 from .config import load_config
 from .debug import debug_log
-from .subagents import attach_subagents, forget_events, is_subagent
+from .subagents import attach_subagents, forget_events, is_subagent, last_background_sign
 from .text import (
     TOKEN_ATTRS,
     TOOL_EVENTS,
@@ -96,6 +100,11 @@ _RETRY_PER_STOP = 3
 _STOP_BUDGET_S = 20.0
 _WORKER_BUDGET_S = 120.0
 _SUBAGENT_WAIT_NS = 60 * 10**9
+# A background subagent that was seen at work gets longer: one command can take this long.
+_BACKGROUND_QUIET_NS = 30 * 60 * 10**9
+# A turn running this long is sent in pieces. Most turns are over sooner and go in one request.
+_LIVE_AFTER_NS = 60 * 10**9
+_LIVE_EVERY_S = 30.0
 _WORKER_MAX_DELAY_S = 15.0
 _WORKER_START_GRACE_S = 10.0
 _HOOK = Path(__file__).resolve().parents[1] / "hooks" / "traceroot_hook.py"
@@ -223,10 +232,25 @@ def handle_record(payload: dict) -> None:
         _state.append_event(cid, ev)
     if ev["event"] == "beforeSubmitPrompt":
         _warm_uv()
-    if ev["event"] == "subagentStop" or (
-        not is_subagent(payload) and not payload.get("parent_agent_id")
-    ):
-        _start_recovery(cfg)
+    # Also from inside a subagent: its parent can wait on it for hours without an event.
+    _start_recovery(cfg)
+
+
+class _Pace:
+    """Worker only: when each chat may be looked at again.
+
+    A long run takes seconds to read, so it gets at most a tenth of the worker's time.
+    """
+
+    def __init__(self):
+        self._next: dict = {}
+
+    def due(self, what: tuple) -> bool:
+        return time.monotonic() >= self._next.get(what, 0)
+
+    def done(self, what: tuple, began: float, at_least_s: float = 0) -> None:
+        now = time.monotonic()
+        self._next[what] = now + max(at_least_s, 10 * (now - began))
 
 
 def _worker_lock(cfg):
@@ -275,21 +299,29 @@ def run_recovery() -> None:
             return
         deadline = time.monotonic() + _WORKER_BUDGET_S
         delay = 1.0
+        pace = _Pace()
+        more = False
         while deadline - time.monotonic() >= _SEND_TIMEOUT_S + 1:
             # A config file can change while the worker waits.
             current = load_config()
             if not current.enabled or _dest(current) != dest:
                 return
-            _recover_lost(current, time.time_ns(), deadline - (_SEND_TIMEOUT_S + 1))
-            _send_pending(current, None, deadline)
+            _recover_lost(current, time.time_ns(), deadline - (_SEND_TIMEOUT_S + 1), pace)
+            more = _send_pending(current, None, deadline, pace)
             time.sleep(min(delay, max(0, deadline - time.monotonic())))
             delay = min(delay * 2, _WORKER_MAX_DELAY_S)
         unfinished = _recover_lost(current, time.time_ns(), time.monotonic() + _SEND_TIMEOUT_S)
     # A parent can stop, or a turn can lose its stop, near the end of this worker's
-    # lifetime. Give it a fresh worker, without restarting the clock for ordinary failures.
-    if unfinished or any(
-        rec.get("subagent_wait", {}).get("until", 0) >= time.time_ns() - _SUBAGENT_WAIT_NS
-        for rec in _pending_for(dest)
+    # lifetime, and a long turn can need more than one worker to send. Give it a fresh
+    # worker, without restarting the clock for ordinary failures.
+    recent = time.time_ns() - _SUBAGENT_WAIT_NS
+    if (
+        unfinished
+        or more
+        or any(
+            max(rec["stop_ns"], rec.get("subagent_wait", {}).get("until", 0)) >= recent
+            for rec in _pending_for(dest)
+        )
     ):
         _start_recovery(cfg)
 
@@ -512,16 +544,28 @@ def _mark_sent(st, settled: _t.Turn | None, turns: list[_t.Turn], prompt: tuple)
     st.last_turn_count = len(turns)
 
 
-def _send(cfg, rec: dict) -> bool:
+class _OutOfTimeError(Exception):
+    """The turn is too big for the time left. The next hook or worker goes on with it."""
+
+
+def _send(cfg, rec: dict, start_until: float, live: bool = False, running: bool = False) -> bool:
+    """Send what the server does not have yet of a turn. Call with the send lock held.
+
+    Each accepted request is written down, so a turn too big for one hook or worker
+    goes on where the last one stopped. No request but the first starts after start_until.
+    live: some of the turn is still going on, so its root stays back.
+    """
     from . import send as _send_mod  # imports opentelemetry; stop hook only
     from . import spans as _s
 
     cid, key = rec["conversation_id"], rec["key"]
+    dest = _dest(cfg)
     spans = _send_mod.collect_spans(
         f"{cid}:{key}",
         tuple(rec["git"]),
-        lambda tracer: _s.build_turn_spans(
+        lambda tracer, ids: _s.build_turn_spans(
             tracer,
+            ids,
             _t.turn_from_dict(rec["turn"]),
             rec["events"],
             session_id=cid,
@@ -530,27 +574,51 @@ def _send(cfg, rec: dict) -> bool:
             stop_ns=rec["stop_ns"],
             max_chars=cfg.max_chars,
             usage=rec.get("usage"),  # absent in turns stored by older versions
+            live=live,
+            running=running,
         ),
+        _state.load_sent(cid, key, dest),
     )
-    if not _export(cfg, spans):
-        debug_log(f"stop: send failed for turn {key}, kept pending, conversation={cid}")
-        return False
+    batches = list(_send_mod.split_requests(spans))
+    for i, batch in enumerate(batches):
+        if i and time.monotonic() > start_until:
+            raise _OutOfTimeError
+        if running and _state.has_pending(cid, key):
+            return False  # its stop came and waits for the send lock
+        if not _export(cfg, batch):
+            kept = "will try again" if live else "kept pending"
+            debug_log(f"stop: send failed for turn {key}, {kept}, conversation={cid}")
+            return False
+        if live or i < len(batches) - 1:
+            _state.add_sent(cid, key, dest, [_send_mod.sent_entry(s) for s in batch])
+    if live:
+        if spans:
+            debug_log(f"live: sent {len(spans)} spans of turn {key}, conversation={cid}")
+        return True
     with _state.conversation_lock(cid):
         st = _state.load_state(cid)
         if key not in st.emitted_keys:
             st.emitted_keys = (st.emitted_keys + [key])[-500:]
             _state.save_state(cid, st)
         _state.drop_pending(cid, key)
+        _state.drop_sent(cid, key, dest)
     debug_log(f"stop: sent turn {key} with {len(spans)} spans, conversation={cid}")
     return True
 
 
-def _finish_subagents(rec: dict) -> bool:
-    """Refresh a deferred trace before its first export and freeze it for retries."""
+def _finish_subagents(cfg, rec: dict, start_until: float, pace: _Pace | None) -> bool:
+    """Refresh a deferred trace before its root goes out and freeze it for retries.
+
+    Until then the worker sends what its background subagents have finished.
+    """
     wait = rec.get("subagent_wait")
     if not wait:
         return True
     cid = rec["conversation_id"]
+    scan, live = ("wait", cid, rec["key"]), ("live", cid, rec["key"])
+    if pace and not pace.due(scan):
+        return False
+    began = time.monotonic()
     now = time.time_ns()
     turn = _t.turn_from_dict(rec["turn"])
     with _state.conversation_lock(cid):
@@ -558,12 +626,28 @@ def _finish_subagents(rec: dict) -> bool:
             e
             for e in _state.read_events(cid)
             if e.get("event") == "subagentStop"
-            and rec["stop_ns"] < event_ns(e) <= wait["until"]
+            and rec["stop_ns"] < event_ns(e)
             and e.get("generation_id") in (None, wait["generation_id"])
         ]
     used, waiting = _attach_settled_subagents(turn, rec["events"] + late, wait["path"], now)
-    if waiting and now < wait["until"]:
-        return False
+    if waiting:
+        until = max(wait["until"], last_background_sign(turn) + _BACKGROUND_QUIET_NS)
+        if now < until:
+            # The file can be big, so not for every sign of life.
+            if until - wait["until"] > _SUBAGENT_WAIT_NS:
+                wait["until"] = until
+                with _state.conversation_lock(cid):
+                    _state.replace_pending(cid, rec["key"], rec)
+            if pace and pace.due(live) and now - rec["stop_ns"] >= _LIVE_AFTER_NS:
+                began_live = time.monotonic()
+                try:
+                    _send(cfg, {**rec, "turn": asdict(turn)}, start_until, live=True)
+                except _OutOfTimeError:
+                    pass
+                pace.done(live, began_live, _LIVE_EVERY_S)
+            if pace:
+                pace.done(scan, began)
+            return False
     rec["turn"] = asdict(turn)
     del rec["subagent_wait"]
     with _state.conversation_lock(cid):
@@ -576,49 +660,58 @@ def _pending_for(dest: str):
     return (rec for rec in _state.list_pending() if rec.get("dest") == dest)
 
 
-def _send_pending(cfg, first: dict | None, deadline: float) -> None:
+def _send_pending(cfg, first: dict | None, deadline: float, pace: _Pace | None = None) -> bool:
     """Send this turn, then up to _RETRY_PER_STOP older ones. Stop at the first failure.
 
     Only turns stored under this API key and host are retried. A failed turn moves
     to the back of the line, so one the server always rejects cannot block the rest.
     Older turns start only while a full send still fits before the deadline.
+    Returns True if only time ran out.
     """
     dest = _dest(cfg)
+    start_until = deadline - (_SEND_TIMEOUT_S + 1)
     first_key = first and (first["conversation_id"], first["key"])
     older = [r for r in _pending_for(dest) if (r["conversation_id"], r["key"]) != first_key]
     retries = 0
     for rec in ([first] if first else []) + older:
         is_retry = rec is not first
         if retries >= _RETRY_PER_STOP:
-            return
-        if is_retry and deadline - time.monotonic() < _SEND_TIMEOUT_S + 1:
+            return False
+        if is_retry and time.monotonic() > start_until:
             debug_log("stop: out of time, older unsent turns wait for the next stop")
-            return
+            return True
         ok = False
         try:
             cid, key = rec["conversation_id"], rec["key"]
-            with _state.send_lock(cid) as acquired:
+            # The worker can be in the middle of sending this turn's last finished steps.
+            with _state.send_lock(cid, 0 if is_retry else _SEND_TIMEOUT_S + 1) as acquired:
                 if not acquired:
                     continue
                 with _state.conversation_lock(cid):
                     if key in _state.load_state(cid).emitted_keys:
                         continue
                     rec = _state.load_pending(cid, key)
-                if not rec or rec.get("dest") != dest or not _finish_subagents(rec):
+                if not rec or rec.get("dest") != dest:
+                    continue
+                if not _finish_subagents(cfg, rec, start_until, pace):
                     continue
                 retries += is_retry
                 try:
-                    ok = _send(cfg, rec)
+                    ok = _send(cfg, rec, start_until)
                 finally:
                     if not ok:
                         with _state.conversation_lock(cid):
                             _state.requeue_pending(cid, key, time.time_ns())
+        except _OutOfTimeError:
+            debug_log(f"stop: out of time, the rest of turn {rec['key']} goes out later")
+            return True
         except ImportError as e:
             debug_log(f"stop: cannot send, {e.name} is not installed; install uv (see README)")
         except Exception as e:
             debug_log(f"stop: could not build turn {rec.get('key')}: {type(e).__name__}: {e}")
         if not ok:
-            return  # likely offline; the next stop tries again
+            return False  # likely offline; the next stop tries again
+    return False
 
 
 def _line_key(turn: _t.Turn) -> str:
@@ -638,9 +731,8 @@ def _claim(st, settled: _t.Turn | None) -> None:
         st.claimed_turns = (st.claimed_turns + [_line_key(settled)])[-500:]
 
 
-def _queue_turn(cfg, cid, key, turn, events, payload, stop_ns, git, subagent_wait=None) -> dict:
-    """Store the trace before consuming its events or attempting a send."""
-    rec = {
+def _turn_record(cfg, cid, key, turn, events, payload, stop_ns, git) -> dict:
+    return {
         "conversation_id": cid,
         "key": key,
         "turn": asdict(turn),
@@ -651,6 +743,11 @@ def _queue_turn(cfg, cid, key, turn, events, payload, stop_ns, git, subagent_wai
         "git": list(git),
         "dest": _dest(cfg),
     }
+
+
+def _queue_turn(cfg, cid, key, turn, events, payload, stop_ns, git, subagent_wait=None) -> dict:
+    """Store the trace before consuming its events or attempting a send."""
+    rec = _turn_record(cfg, cid, key, turn, events, payload, stop_ns, git)
     if subagent_wait:
         rec["subagent_wait"] = subagent_wait
     for field in TOKEN_ATTRS:
@@ -691,8 +788,29 @@ def _signs_of_work(events: list[dict], starts: list[dict]) -> list[tuple[int, in
     return out
 
 
-def _recover_chat(cfg, cid: str, now_ns: int, deadline: float) -> bool:
-    """Queue this chat's lost turns. True if one was queued or is still in its quiet minute."""
+def _send_live(cfg, cid, turn, events, start: dict, path: Path, now_ns: int, until: float) -> None:
+    """Send the finished steps of a turn that still runs.
+
+    Its events stay: stop builds the whole turn again and sends what is missing or changed.
+    """
+    key = start["generation_id"]
+    attach_subagents(turn, events, str(path), now_ns)
+    git = _resolve_git(start, _state.ConversationState())
+    rec = _turn_record(cfg, cid, key, turn, events, start, now_ns, git)
+    with _state.send_lock(cid) as acquired:
+        if not acquired:
+            return
+        with _state.conversation_lock(cid):
+            if start not in _state.read_events(cid):
+                return  # its stop came meanwhile
+        _send(cfg, rec, until, live=True, running=True)
+
+
+def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, pace: _Pace | None = None) -> bool:
+    """Queue this chat's lost turns. True if one was queued or is still in its quiet minute.
+
+    With a pace (the worker), a long turn that still runs is sent as far as it got.
+    """
     unfinished = False
     with _state.conversation_lock(cid):
         events = sorted(_state.drop_stale(_state.read_events(cid)), key=event_ns)
@@ -759,6 +877,17 @@ def _recover_chat(cfg, cid: str, now_ns: int, deadline: float) -> bool:
         # transcript, so the file's age says nothing once there is one.
         last_sign = max(min(newer) if superseded else modified, *map(event_ns, mine))
         if not (superseded or ended):
+            live = ("live", cid, gid)
+            # Without an id from Cursor, stop can file the turn under another key.
+            if pace and gid and settled and now_ns - start_ns >= _LIVE_AFTER_NS and pace.due(live):
+                began = time.monotonic()
+                try:
+                    _send_live(cfg, cid, settled, mine, start, path, now_ns, deadline)
+                except _OutOfTimeError:
+                    pass
+                except Exception as e:
+                    debug_log(f"live: could not send turn {gid}: {type(e).__name__}: {e}")
+                pace.done(live, began, _LIVE_EVERY_S)
             continue
         if now_ns - last_sign < _LOST_QUIET_NS:
             unfinished = True
@@ -794,21 +923,26 @@ def _recover_chat(cfg, cid: str, now_ns: int, deadline: float) -> bool:
                     _mark_sent(st, settled, turns, ("", False))
             st.newest_start_ns = max(st.newest_start_ns, start_ns)
             _state.save_state(cid, st)
-            _state.write_events(cid, [e for e in current if e not in mine])
+            _state.write_events(cid, _state.without(current, mine))
         if not waiting:
             forget_events(used)
     return unfinished
 
 
-def _recover_lost(cfg, now_ns: int, deadline: float) -> bool:
+def _recover_lost(cfg, now_ns: int, deadline: float, pace: _Pace | None = None) -> bool:
     unfinished = False
     for chat in _state.event_conversations():
         if time.monotonic() >= deadline:
             break
+        if pace and not pace.due(("chat", chat)):
+            continue
+        began = time.monotonic()
         try:
-            unfinished |= _recover_chat(cfg, chat, now_ns, deadline)
+            unfinished |= _recover_chat(cfg, chat, now_ns, deadline, pace)
         except Exception as e:
             debug_log(f"stop: recovery failed for conversation={chat}: {type(e).__name__}")
+        if pace:
+            pace.done(("chat", chat), began)
     return unfinished
 
 

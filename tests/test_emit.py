@@ -1132,14 +1132,15 @@ def test_answer_recorded_before_tools_gives_no_negative_span(exporter, clock):
 
 def test_closed_chat_events_dropped_by_stop_elsewhere(exporter, clock):
     """A chat closed mid-turn gets no stop of its own, so another chat's stop cleans up."""
-    old = {"event": "beforeSubmitPrompt", "ts_ns": clock[0] - state.EVENT_TTL_NS, "prompt": "x"}
-    fresh = {**old, "ts_ns": clock[0]}
-    state.append_event("closed", old)
-    state.append_event("closed", fresh)
+    event = {"event": "beforeSubmitPrompt", "ts_ns": clock[0] - state.EVENT_TTL_NS, "prompt": "x"}
+    for cid, age_ns in (("closed", state.EVENT_TTL_NS), ("open", 0)):
+        state.append_event(cid, event)
+        at = clock[0] - age_ns
+        os.utime(state.STATE_ROOT / cid / "events.jsonl", ns=(at, at))
 
     events_turn("g1", "elsewhere")
 
-    assert state.read_events("closed") == [fresh]
+    assert (state.read_events("closed"), state.read_events("open")) == ([], [event])
 
 
 # ---------------------------------------------------------------------------
@@ -1332,7 +1333,8 @@ def test_turn_status_comes_from_its_end_marker(end, want):
         ({"status": "success"}, 30, False, None),
         (None, 61, False, None),
         ({"status": "success"}, 61, True, None),
-        ({"status": "error"}, 86401, False, None),
+        ({"status": "error"}, 2 * 86400, False, StatusCode.ERROR),
+        ({"status": "error"}, 7 * 86400 + 1, False, None),
     ],
 )
 def test_other_stop_recovers_quiet_turn(exporter, clock, isolated, marker, age, child, expected):
@@ -1588,7 +1590,8 @@ def test_recording_starts_detached_worker(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: calls.append((args, kwargs)))
     monkeypatch.setattr(emit, "_start_recovery", REAL_START_RECOVERY)
 
-    emit.dispatch({**prompt("child"), "parent_agent_id": "main"})
+    # A parent can wait for hours on a subagent, which is then the only one with events.
+    emit.dispatch({**shell("child"), "parent_agent_id": "main"})
     emit.dispatch(prompt("main"))
     emit.dispatch(shell("main"))
 

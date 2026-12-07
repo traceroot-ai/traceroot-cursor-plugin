@@ -22,10 +22,9 @@ from . import transcript as _t
 from .debug import debug_log
 from .text import event_ns
 
-# Subagents can start subagents. Both limits keep a runaway turn from filling
-# the stop hook's 30s or the pending file.
-MAX_DEPTH = 5
-MAX_PER_TURN = 50
+# Subagents can start subagents. This keeps a runaway chain off Python's recursion
+# limit. The Codex plugin stops at the same depth.
+MAX_DEPTH = 32
 # File times can be coarser than the hook clock.
 _MTIME_SLACK_NS = 2 * 10**9
 
@@ -59,10 +58,13 @@ def _stops_of(child_id: str, events: list[dict]) -> list[dict]:
     return sorted(stops, key=event_ns)
 
 
-def _load_runs(dirs: list[Path], events: list[dict], since_ns: int) -> list[dict]:
+def _load_runs(
+    dirs: list[Path], events: list[dict], since_ns: int, parsed: dict[Path, list[_t.Turn]]
+) -> list[dict]:
     """Every prompt given to a subagent in dirs, in the order the runs finished.
 
     A file last written before this turn started belongs to an older turn.
+    parsed keeps the files already read, since every parent looks in the shared folder.
     """
     files = []
     for f in {f for d in dirs for f in d.glob("*.jsonl")}:
@@ -74,9 +76,11 @@ def _load_runs(dirs: list[Path], events: list[dict], since_ns: int) -> list[dict
             files.append((mtime_ns, f))
 
     runs = []
-    for mtime_ns, f in sorted(files)[-MAX_PER_TURN:]:
+    for mtime_ns, f in sorted(files):
         try:
-            turns = _t.all_turns(_t.read_records(f))
+            if f not in parsed:
+                parsed[f] = _t.all_turns(_t.read_records(f))
+            turns = parsed[f]
         except Exception as e:
             debug_log(f"stop: skipped subagent {f.stem}: {type(e).__name__}: {e}")
             continue
@@ -94,7 +98,7 @@ def _load_runs(dirs: list[Path], events: list[dict], since_ns: int) -> list[dict
     return sorted(runs, key=lambda r: (r["end_ns"], r["turn"].index))
 
 
-def _background(call: dict) -> bool:
+def is_background(call: dict) -> bool:
     args = call.get("input")
     return (
         call["name"] == "Task" and isinstance(args, dict) and args.get("run_in_background") is True
@@ -114,6 +118,7 @@ def attach_subagents(
     since_ns = min((event_ns(e) for e in events if e.get("ts_ns")), default=0)
     taken: set[tuple[str, int]] = set()
     used: dict[str, list[dict]] = {}
+    parsed: dict[Path, list[_t.Turn]] = {}
     waiting = False
 
     def own_events(run: dict, stops: list[dict]) -> list[dict]:
@@ -137,7 +142,7 @@ def attach_subagents(
             return
 
         runs_by_prompt: dict[str, list[dict]] = {}
-        for run in _load_runs(dirs, parent_events, since_ns):
+        for run in _load_runs(dirs, parent_events, since_ns, parsed):
             runs_by_prompt.setdefault(_norm(run["turn"].user_text), []).append(run)
         linked = []
         for prompt, calls in groups.items():
@@ -162,17 +167,14 @@ def attach_subagents(
                 if run:
                     same.remove(run)
                     pairs.append((call, run))
-                elif _background(call):
+                elif is_background(call):
                     waiting |= not (previous["stop"] or previous["turn"]["ended"])
             # Two calls with one prompt but a single run: whose it is, is unknown.
             if len(same) >= len(unlinked) and unlinked:
                 pairs.extend(zip(unlinked, same[-len(unlinked) :]))
             else:
-                waiting |= any(_background(c) for c in unlinked)
+                waiting |= any(is_background(c) for c in unlinked)
             for call, run in pairs:
-                if len(taken) >= MAX_PER_TURN:
-                    debug_log(f"stop: left out subagents over {MAX_PER_TURN} in one turn")
-                    break
                 taken.add((run["id"], run["turn"].index))
                 linked.append((call, run))
 
@@ -184,7 +186,7 @@ def attach_subagents(
                 below = [top.parent / child_id / "subagents", top / "subagents"]
                 attach(child, child_events, below, depth + 1)
                 args = call["input"]
-                waiting |= _background(call) and not (stop or child.ended)
+                waiting |= is_background(call) and not (stop or child.ended)
                 call["subagent"] = {
                     "id": child_id,
                     "type": stop.get("subagent_type") or args.get("subagent_type") or "",
@@ -202,10 +204,27 @@ def attach_subagents(
     return used, waiting
 
 
+def is_over(child: dict) -> bool:
+    """True if a linked subagent (call["subagent"]) has finished."""
+    return bool(child["stop"] or child["turn"]["ended"])
+
+
+def last_background_sign(turn: _t.Turn) -> int:
+    """When a background subagent that still runs last did something, 0 if none runs."""
+    newest = 0
+    for child in (c.get("subagent") for step in turn.steps for c in step.tool_calls):
+        if not child:
+            continue
+        below = last_background_sign(_t.turn_from_dict(child["turn"]))
+        own = 0 if is_over(child) else max([child["end_ns"], *map(event_ns, child["events"])])
+        newest = max(newest, own, below)
+    return newest
+
+
 def forget_events(used: dict[str, list[dict]]) -> None:
     """Drop subagent events that are now stored in a pending turn."""
     for child_id, events in used.items():
         if events:
             with _state.conversation_lock(child_id):
-                rest = [e for e in _state.read_events(child_id) if e not in events]
+                rest = _state.without(_state.read_events(child_id), events)
                 _state.write_events(child_id, rest)

@@ -5,6 +5,7 @@ Layout: STATE_ROOT/<conversation_id>/
   state.json    which turns were already sent, last sent turn index, cached git info
   events.jsonl  hook events (prompt, tool results, final text) waiting for Stop
   pending/      one <turn key>.json per turn the server has not accepted yet
+  sent-*.jsonl  spans of an unfinished turn the server already has, one line each
 
 The transcript has no tool results or timestamps, so the recording hooks
 write them here and the Stop hook joins them back in.
@@ -30,13 +31,16 @@ except ImportError:  # Windows: run without a lock rather than fail
 
 STATE_ROOT = Path.home() / ".cursor" / "state" / "traceroot"
 
-# Events whose Stop never came (crash, window closed) are dropped after this.
+_DAY_NS = 24 * 3600 * 10**9
+# Events whose Stop never came (crash, window closed) are dropped once their chat and
+# its subagents have been silent for this long. One turn can run for days.
 # Turns the server never accepted are dropped after the same time.
-EVENT_TTL_NS = 24 * 3600 * 10**9
+EVENT_TTL_NS = 7 * _DAY_NS
 # Unsent turns kept per conversation; the oldest goes first.
 PENDING_MAX = 50
 # A conversation's folder is removed after this long without a write.
-UNUSED_TTL_NS = 30 * EVENT_TTL_NS
+UNUSED_TTL_NS = 30 * _DAY_NS
+_LOCK_POLL_S = 0.1
 
 
 @dataclass
@@ -88,21 +92,25 @@ def conversation_lock(conversation_id: str):
 
 
 @contextmanager
-def send_lock(conversation_id: str):
-    """Skip a chat another stop is exporting, without blocking recording hooks."""
-    with try_lock(_dir(conversation_id) / ".send-lock") as acquired:
+def send_lock(conversation_id: str, wait_s: float = 0):
+    """Skip a chat another process is exporting, without blocking recording hooks."""
+    with try_lock(_dir(conversation_id) / ".send-lock", wait_s) as acquired:
         yield acquired
 
 
 @contextmanager
-def try_lock(path: Path):
+def try_lock(path: Path, wait_s: float = 0):
+    give_up = time.monotonic() + wait_s
     with path.open("a+") as fh:
-        if fcntl:
+        while fcntl:
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
             except BlockingIOError:
-                yield False
-                return
+                if time.monotonic() >= give_up:
+                    yield False
+                    return
+            time.sleep(_LOCK_POLL_S)
         yield True
 
 
@@ -135,9 +143,41 @@ def write_events(conversation_id: str, events: list[dict]) -> None:
     _replace(_dir(conversation_id) / "events.jsonl", text)
 
 
+def without(events: list[dict], gone: list[dict]) -> list[dict]:
+    """events minus gone. A long turn has thousands, so no pairwise compare."""
+    keys = {json.dumps(e, sort_keys=True, default=str) for e in gone}
+    return [e for e in events if json.dumps(e, sort_keys=True, default=str) not in keys]
+
+
 def drop_stale(events: list[dict]) -> list[dict]:
+    """Drop turns whose newest event is too old. A turn's early events stay with it."""
+    newest: dict = {}
+    for e in events:
+        gid = str(e.get("generation_id"))
+        newest[gid] = max(newest.get(gid, 0), event_ns(e))
     now_ns = time.time_ns()
-    return [e for e in events if now_ns - event_ns(e) < EVENT_TTL_NS]
+    return [e for e in events if now_ns - newest[str(e.get("generation_id"))] < EVENT_TTL_NS]
+
+
+def _sent_file(conversation_id: str, key: str, dest: str) -> Path:
+    # A run that switches to another project starts over there.
+    return _dir(conversation_id) / f"sent-{_safe(key)}-{dest}.jsonl"
+
+
+def load_sent(conversation_id: str, key: str, dest: str) -> dict[str, dict]:
+    records = read_records(_sent_file(conversation_id, key, dest))
+    return {r["id"]: r for r in records if "id" in r and type(r.get("start")) is int}
+
+
+def add_sent(conversation_id: str, key: str, dest: str, entries: list[dict]) -> None:
+    # The newline goes first: a killed write leaves half a line, and it must not eat the next.
+    text = "".join("\n" + json.dumps(e) for e in entries)
+    with open(_sent_file(conversation_id, key, dest), "a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def drop_sent(conversation_id: str, key: str, dest: str) -> None:
+    _sent_file(conversation_id, key, dest).unlink(missing_ok=True)
 
 
 def _remove_if_unused(d: Path) -> None:
@@ -150,8 +190,8 @@ def _remove_if_unused(d: Path) -> None:
                 (d / "pending").rmdir()  # fails if not empty, which keeps the folder
             # A hook killed in the middle of a write leaves a .tmp file.
             names = ("events.jsonl", "events.tmp", "state.json", "state.tmp", ".send-lock", ".lock")
-            for name in names:
-                (d / name).unlink(missing_ok=True)
+            for f in [*(d / name for name in names), *d.glob("sent-*.jsonl")]:
+                f.unlink(missing_ok=True)
             d.rmdir()
     except OSError:
         pass
@@ -165,12 +205,51 @@ def drop_stale_everywhere() -> None:
     """Drop expired events and unused folders, also of chats that never get another stop."""
     for lock in STATE_ROOT.glob("*/.lock"):
         _remove_if_unused(lock.parent)
+    now_ns = time.time_ns()
+    last_write: dict[str, int] = {}
+    family: dict[str, str] = {}
     for cid in event_conversations():
+        try:
+            last_write[cid] = (STATE_ROOT / cid / "events.jsonl").stat().st_mtime_ns
+            family[cid] = _parent(cid) or cid
+        except OSError:
+            continue
+
+    def top(cid: str) -> str:
+        for _ in range(len(family)):
+            if family.get(cid, cid) == cid:
+                break
+            cid = family[cid]
+        return cid
+
+    # A parent is silent while its subagent works, and a finished subagent's events
+    # wait for the parent's stop. So the whole family counts as one.
+    active: dict[str, int] = {}
+    for cid, at in last_write.items():
+        active[top(cid)] = max(active.get(top(cid), 0), at)
+    for cid in last_write:
+        if now_ns - active[top(cid)] < EVENT_TTL_NS:
+            continue
         with conversation_lock(cid):
-            events = read_events(cid)
-            kept = drop_stale(events)
-            if len(kept) < len(events):
-                write_events(cid, kept)
+            if read_events(cid):
+                write_events(cid, [])
+
+
+def _parent(conversation_id: str) -> str | None:
+    """The chat that started this one, as its first readable event tells."""
+    with open(STATE_ROOT / conversation_id / "events.jsonl", encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                event = json.loads(line)
+                path = Path(event.get("transcript_path") or "")
+            except Exception:
+                continue
+            if path.parent.name == "subagents":
+                return _safe(path.parent.parent.name)
+            # subagentStop is filed under the parent itself.
+            parent = event.get("event") != "subagentStop" and event.get("parent_agent_id")
+            return _safe(str(parent)) if parent else None
+    return None
 
 
 def _pending_dir(conversation_id: str) -> Path:
@@ -231,7 +310,7 @@ def drop_pending(conversation_id: str, key: str) -> None:
 def requeue_pending(conversation_id: str, key: str, now_ns: int) -> None:
     """Move a turn to the back of the retry line. Call with the conversation lock held.
 
-    Only the file name changes; the 24h limit still counts from the record's stop time.
+    Only the file name changes; the EVENT_TTL_NS limit still counts from the record's stop time.
     """
     f = _pending_file(conversation_id, key)
     if f:
@@ -259,7 +338,7 @@ def list_pending(now_ns: int | None = None) -> list[dict]:
             continue
         if now_ns - int(rec.get("stop_ns") or 0) >= EVENT_TTL_NS:
             f.unlink(missing_ok=True)
-            debug_log(f"stop: dropped turn {rec.get('key')}, unsent for 24h")
+            debug_log(f"stop: dropped turn {rec.get('key')}, unsent for too long")
             continue
         out.append(rec)
     return out

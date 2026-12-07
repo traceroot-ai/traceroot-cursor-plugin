@@ -6,6 +6,7 @@ and join the parent's trace at the parent's stop. All text here is invented.
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 from opentelemetry.sdk.trace.export import SpanExportResult
@@ -574,7 +575,7 @@ def test_grandchild_with_same_prompt_is_not_its_own_parent(scene, exporter):
 
 def chain(scene, length):
     """c1 starts c2, which starts c3, up to length; stops are filed under each one's parent."""
-    prompts = [PROMPT_A, PROMPT_B, PROMPT_C]
+    prompts = [f"Check folder {i + 1} for unused helpers." for i in range(length)]
     scene.begin([prompts[0]])
     for i in range(length):
         later = prompts[i + 1 : i + 2] if i + 1 < length else []
@@ -601,30 +602,27 @@ def test_nesting_over_max_depth_still_sends_parent(scene, exporter, monkeypatch)
     assert roots(exporter) == ["Cursor Turn"]
 
 
-def test_sibling_cap_keeps_max_per_turn(scene, exporter, monkeypatch):
-    monkeypatch.setattr(subagents, "MAX_PER_TURN", 2)
-    prompts = [f"{PROMPT_A} Part {n}." for n in range(4)]
-    scene.begin(prompts)
-    for n, prompt in enumerate(prompts):
-        scene.spawn(f"c{n}", prompt, f"call-{n}")
-    scene.stop()
+def test_each_subagent_file_is_read_once(scene, exporter, monkeypatch):
+    """Every parent looks in the shared folder, so rereading it would outlast the stop hook."""
+    reads = []
+    read_records = subagents._t.read_records
+    monkeypatch.setattr(
+        subagents._t, "read_records", lambda p: reads.append(Path(p).stem) or read_records(p)
+    )
+    chain(scene, 6)
 
-    assert (len(named(exporter, "Cursor Subagent")), roots(exporter)) == (2, ["Cursor Turn"])
+    assert len(subagent_parents(exporter)) == 6
+    assert sorted(r for r in reads if r.startswith("c") and r[1:].isdigit()) == [
+        f"c{i}" for i in range(1, 7)
+    ]
 
 
-def test_nested_cap_counts_whole_turn(scene, exporter, monkeypatch):
-    """The cap is for the whole turn, not per level."""
-    monkeypatch.setattr(subagents, "MAX_PER_TURN", 2)
-    scene.begin([PROMPT_A])
-    scene.write_child("c1", PROMPT_A, tasks=[PROMPT_B, PROMPT_C])
-    scene.write_child("g1", PROMPT_B, home="c1")
-    scene.write_child("g2", PROMPT_C, home="c1")
-    scene.child_stop("g1", PROMPT_B, "call-2", owner="c1", home="c1")
-    scene.child_stop("g2", PROMPT_C, "call-3", owner="c1", home="c1")
-    scene.child_stop("c1", PROMPT_A, "call-1")
-    scene.stop()
+def test_deepest_allowed_chain_is_sent_whole(scene, exporter):
+    """Every level adds recursion to the build and to the stored JSON."""
+    chain(scene, subagents.MAX_DEPTH)
 
-    assert (len(named(exporter, "Cursor Subagent")), roots(exporter)) == (2, ["Cursor Turn"])
+    assert len(subagent_parents(exporter)) == subagents.MAX_DEPTH
+    assert roots(exporter) == ["Cursor Turn"]
 
 
 # ---------------------------------------------------------------------------
@@ -944,6 +942,10 @@ def test_background_wait_expires_with_available_steps(scene, exporter, clock, ch
 
     clock[0] += emit._SUBAGENT_WAIT_NS
     emit.dispatch(hook("stop", "separate-chat"))
+    if child_started:  # it was seen at work, so it gets longer
+        assert exporter.attempts == []
+        clock[0] += emit._BACKGROUND_QUIET_NS
+        emit.dispatch(hook("stop", "separate-chat"))
 
     assert len(named(exporter, "Cursor Turn")) == 1
     assert [s.attributes["output.value"] for s in named(exporter, "Cursor Subagent")] == (
