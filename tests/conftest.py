@@ -9,7 +9,16 @@ import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.trace.export import SpanExportResult
 
-from traceroot_cursor import config, emit, state
+from traceroot_cursor import app, config, emit, state
+
+
+@pytest.fixture(autouse=True)
+def _cursor_app(monkeypatch):
+    """Every test serves Cursor unless it says otherwise, and never the real Grok home."""
+    app.use("cursor")
+    monkeypatch.delenv("GROK_HOME", raising=False)
+    yield
+    app.use("cursor")
 
 
 @pytest.fixture

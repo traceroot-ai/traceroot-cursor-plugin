@@ -3,9 +3,11 @@
 # requires-python = ">=3.11"
 # dependencies = ["traceroot>=0.1.11"]
 # ///
-"""Cursor hook entry point. Reads the hook JSON on stdin, prints the reply JSON.
+"""Hook entry point for Cursor and the Grok CLI. Reads the hook JSON on stdin.
 
-Always exits 0 and always prints valid JSON: tracing must never block Cursor.
+Cursor gets a reply JSON on stdout. The Grok CLI gets nothing: exit 0 and no
+output, because printed text can reach the model and exit 2 blocks the prompt.
+Always exits 0: tracing must never block the agent.
 """
 
 import json
@@ -16,9 +18,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def main() -> int:
+    flags = set(sys.argv[1:])
     reply: dict = {}
     try:
-        if sys.argv[1:] == ["--recover"]:
+        if "--grok" in flags:
+            # Before config, state or emit is imported: they read their folders at import.
+            from traceroot_cursor import app
+
+            app.use("grok")
+        if "--recover" in flags:
             from traceroot_cursor.emit import run_recovery
 
             run_recovery()
@@ -37,13 +45,14 @@ def main() -> int:
             debug_exc("hook failed")
         except Exception:
             pass
-    sys.stdout.write(json.dumps(reply))
-    sys.stdout.flush()
+    if "--grok" not in flags:
+        sys.stdout.write(json.dumps(reply))
+        sys.stdout.flush()
     return 0
 
 
 if __name__ == "__main__":
     main()
     # Skip atexit handlers: a send that timed out still runs on a daemon thread,
-    # and Cursor waits on this process until it exits.
+    # and the app waits on this process until it exits.
     os._exit(0)

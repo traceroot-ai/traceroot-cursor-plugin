@@ -1,13 +1,14 @@
 """Plugin config, read for the folders a turn runs in.
 
-The more a setting is about Cursor, the more it counts: TRACEROOT_CURSOR_* env
-vars, then ~/.cursor/traceroot.json, then the TRACEROOT_* env vars. Those last
-ones are shared with the app being built, whose key must not pull Cursor turns
-into the app's project. For the same reason, TRACEROOT_HOST_URL counts only
-together with TRACEROOT_API_KEY.
+The more a setting is about the app, the more it counts: its own env vars
+(TRACEROOT_CURSOR_* or TRACEROOT_GROK_*), then its own traceroot.json, then the
+TRACEROOT_* env vars. Those last ones are shared with the app being built, whose
+key must not pull the agent's turns into the app's project. For the same reason,
+TRACEROOT_HOST_URL counts only together with TRACEROOT_API_KEY.
 
-A folder can hold its own .cursor/traceroot.json. It can switch tracing and label
-traces, nothing else: a cloned repo must not decide where prompts are sent.
+A folder can hold its own settings file (.cursor/ or .grok/traceroot.json). It can
+switch tracing and label traces, nothing else: a cloned repo must not decide where
+prompts are sent.
 
 Cursor started from the Dock does not inherit shell env vars, and plugin
 "variables" are not passed to hook processes, so a config file is the
@@ -21,7 +22,9 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-CONFIG_FILE = Path.home() / ".cursor" / "traceroot.json"
+from . import app
+
+CONFIG_FILE = app.home() / "traceroot.json"
 
 
 @dataclass
@@ -56,7 +59,7 @@ def _folder_values(folders) -> list[dict]:
         # A link can lead into a private repo, so the real folders above it count too.
         for start in (Path(folder), Path(os.path.realpath(folder))):
             for place in (start, *start.parents):
-                paths[os.path.realpath(place / ".cursor" / "traceroot.json")] = None
+                paths[os.path.realpath(place / app.current.home / "traceroot.json")] = None
     found = (_read(path) for path in paths if path != own)
     # A file nobody can read may have said "off", so it counts as that.
     return [{"enabled": False} if data is None else data for data in found]
@@ -74,11 +77,12 @@ def _first(*values) -> str:
 
 
 def load_config(folders=None) -> Config:
-    """folders is Cursor's workspace_roots. Without it, only what holds everywhere is read."""
+    """folders is the app's workspace_roots. Without it, only what holds everywhere is read."""
     own = _read(CONFIG_FILE)
     f = own or {}
     near = _folder_values(folders)
     env = os.environ.get
+    prefix = app.current.env
 
     try:
         max_chars = int(_first(env("TRACEROOT_PLUGIN_MAX_CHARS"), f.get("max_chars"), "20000"))
@@ -96,20 +100,20 @@ def load_config(folders=None) -> Config:
     # Off wins. Only the user's own file is a default that a folder can turn back on,
     # and not if it cannot be read: its key is gone too, and the app's would be used.
     off = own is None or any(map(is_off, [*switches, env("TRACEROOT_ENABLED")]))
-    cursor_key = _first(env("TRACEROOT_CURSOR_API_KEY"), f.get("api_key"))
+    own_key = _first(env(f"{prefix}API_KEY"), f.get("api_key"))
     return Config(
-        api_key=cursor_key or _first(env("TRACEROOT_API_KEY")),
+        api_key=own_key or _first(env("TRACEROOT_API_KEY")),
         host_url=_first(
-            env("TRACEROOT_CURSOR_HOST_URL"),
+            env(f"{prefix}HOST_URL"),
             f.get("host_url"),
-            None if cursor_key else env("TRACEROOT_HOST_URL"),
+            None if own_key else env("TRACEROOT_HOST_URL"),
             "https://app.traceroot.ai",
         ),
         max_chars=max_chars,
         debug=_first(env("TRACEROOT_PLUGIN_DEBUG"), f.get("debug")).lower() in ("1", "true", "yes"),
         enabled=not off and (any(map(is_on, switches)) or not is_off(f.get("enabled"))),
         user_id=_first(
-            env("TRACEROOT_CURSOR_USER_ID"), *(v.get("user_id") for v in near), f.get("user_id")
+            env(f"{prefix}USER_ID"), *(v.get("user_id") for v in near), f.get("user_id")
         ),
         environment=_first(
             *(v.get("environment") for v in near),

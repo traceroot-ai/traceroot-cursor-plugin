@@ -98,11 +98,19 @@ def _load_runs(
     return sorted(runs, key=lambda r: (r["end_ns"], r["turn"].index))
 
 
+def is_spawn_name(name) -> bool:
+    """True for a tool that starts a subagent: Cursor's Task, or the Grok CLI's names for it."""
+    return name in ("Task", "task", "spawn_subagent")
+
+
 def is_background(call: dict) -> bool:
+    """True if this tool call started a subagent that can outlive the turn."""
     args = call.get("input")
-    return (
-        call["name"] == "Task" and isinstance(args, dict) and args.get("run_in_background") is True
-    )
+    if not isinstance(args, dict) or not is_spawn_name(call.get("name")):
+        return False
+    run = args.get("run_in_background")
+    # The Grok CLI spawns subagents in the background unless told otherwise.
+    return run is True or (call["name"] != "Task" and run is None)
 
 
 def attach_subagents(
@@ -205,7 +213,14 @@ def attach_subagents(
 
 
 def is_over(child: dict) -> bool:
-    """True if a linked subagent (call["subagent"]) has finished."""
+    """True if a linked subagent (call["subagent"]) has finished.
+
+    Grok children carry an "over" flag, because their "stop" is a status dict
+    that is always truthy. Cursor children have no "over"; their stop event or
+    ended turn says the child is done.
+    """
+    if "over" in child:
+        return bool(child["over"])
     return bool(child["stop"] or child["turn"]["ended"])
 
 

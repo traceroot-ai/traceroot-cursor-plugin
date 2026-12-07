@@ -25,8 +25,9 @@ _REDACTED = "[REDACTED]"
 @dataclass
 class Step:
     text: str
-    # [{"name": str, "input": Any}], plus "subagent" on a call that started one (subagents.py)
+    # [{"name": str, "input": Any, "id": str?}], plus "subagent" on a call that started one
     tool_calls: list = field(default_factory=list)
+    thinking: str = ""  # the CLI writes it per step; Cursor sends it as a hook event
 
 
 @dataclass
@@ -36,6 +37,8 @@ class Turn:
     steps: list = field(default_factory=list)
     ended: bool = False  # a turn_ended marker follows the user line
     status: str = ""  # how the marker says it ended, in the stop hook's words
+    # Subagents the CLI found with no sure tool call. They go under the turn itself.
+    subagents: list = field(default_factory=list)
 
 
 def turn_from_dict(data: dict) -> Turn:

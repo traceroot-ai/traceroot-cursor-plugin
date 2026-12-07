@@ -5,6 +5,7 @@ Layout: STATE_ROOT/<conversation_id>/
   .send-lock    flock target; one process at a time sends this conversation's turns
   state.json    which turns were already sent, last sent turn index, cached git info
   events.jsonl  hook events (prompt, tool results, final text) waiting for Stop
+  notes.jsonl   Grok CLI turns being recorded, one note per turn
   pending/      one <turn key>.json per turn the server has not accepted yet
   sent-*.jsonl  spans of an unfinished turn the server already has, one line each
 
@@ -22,6 +23,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import app
 from .text import event_ns
 from .transcript import read_records
 
@@ -30,7 +32,7 @@ try:
 except ImportError:  # Windows: run without a lock rather than fail
     fcntl = None
 
-STATE_ROOT = Path.home() / ".cursor" / "state" / "traceroot"
+STATE_ROOT = app.home() / "state" / "traceroot"
 
 _DAY_NS = 24 * 3600 * 10**9
 # Events whose Stop never came (crash, window closed) are dropped once their chat and
@@ -162,6 +164,36 @@ def without(events: list[dict], gone: list[dict]) -> list[dict]:
     return [e for e in events if json.dumps(e, sort_keys=True, default=str) not in keys]
 
 
+def _notes_file(conversation_id: str) -> Path:
+    return _dir(conversation_id) / "notes.jsonl"
+
+
+def read_notes(conversation_id: str) -> list[dict]:
+    return read_records(_notes_file(conversation_id))
+
+
+def write_notes(conversation_id: str, notes: list[dict]) -> None:
+    """Replace the note file. Call with the conversation lock held."""
+    text = "".join(json.dumps(n, default=str) + "\n" for n in notes)
+    _replace(_notes_file(conversation_id), text)
+
+
+def list_notes() -> list[dict]:
+    """Every saved note of every chat."""
+    return [n for f in STATE_ROOT.glob("*/notes.jsonl") for n in read_records(f)]
+
+
+def prune_notes(now_ns: int) -> None:
+    """Drop notes with no sign of life for EVENT_TTL_NS. Call drop_stale_everywhere first."""
+    for f in STATE_ROOT.glob("*/notes.jsonl"):
+        cid = f.parent.name
+        with conversation_lock(cid):
+            notes = read_notes(cid)
+            kept = [n for n in notes if now_ns - int(n.get("updated_ns") or 0) < EVENT_TTL_NS]
+            if len(kept) != len(notes):
+                write_notes(cid, kept)
+
+
 def drop_stale(events: list[dict]) -> list[dict]:
     """Drop turns whose newest event is too old. A turn's early events stay with it."""
     newest: dict = {}
@@ -202,7 +234,16 @@ def _remove_if_unused(d: Path) -> None:
             if (d / "pending").exists():
                 (d / "pending").rmdir()  # fails if not empty, which keeps the folder
             # A hook killed in the middle of a write leaves a .tmp file.
-            names = ("events.jsonl", "events.tmp", "state.json", "state.tmp", ".send-lock", ".lock")
+            names = (
+                "events.jsonl",
+                "events.tmp",
+                "notes.jsonl",
+                "notes.tmp",
+                "state.json",
+                "state.tmp",
+                ".send-lock",
+                ".lock",
+            )
             for f in [*(d / name for name in names), *d.glob("sent-*.jsonl")]:
                 f.unlink(missing_ok=True)
             d.rmdir()
@@ -246,6 +287,7 @@ def drop_stale_everywhere() -> None:
         with conversation_lock(cid):
             if read_events(cid):
                 write_events(cid, [])
+    prune_notes(now_ns)
 
 
 def _parent(conversation_id: str) -> str | None:
@@ -328,6 +370,13 @@ def requeue_pending(conversation_id: str, key: str, now_ns: int) -> None:
     f = _pending_file(conversation_id, key)
     if f:
         os.replace(f, f.with_name(f"{now_ns:020d}-{_safe(key)}.json"))
+
+
+def session_pending(conversation_id: str) -> bool:
+    """True if this conversation has an unsent turn."""
+    return any(
+        p.parent.parent.name == _safe(conversation_id) for p in STATE_ROOT.glob("*/pending/*.json")
+    )
 
 
 def list_pending(now_ns: int | None = None) -> list[dict]:

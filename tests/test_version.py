@@ -15,3 +15,11 @@ def test_plugin_version_matches_everywhere():
     assert plugin == SDK_VERSION
     assert market["metadata"]["version"] == plugin
     assert project == plugin
+
+
+def test_grok_manifest_has_the_same_version():
+    """One plugin, two apps: the version must not drift between them."""
+    cursor = json.loads((ROOT / ".cursor-plugin" / "plugin.json").read_text())["version"]
+    plugin = json.loads((ROOT / ".grok-plugin" / "plugin.json").read_text())["version"]
+
+    assert plugin == cursor

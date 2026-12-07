@@ -33,6 +33,7 @@ from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import app
 from . import state as _state
 from . import transcript as _t
 from .config import load_config
@@ -205,6 +206,11 @@ def _export(cfg, spans) -> bool:
 
 def dispatch(payload: dict) -> dict:
     event = payload.get("hook_event_name")
+    if app.current.name == "grok":
+        from . import grok
+
+        grok.handle_hook(payload)
+        return {}
     if event in RECORD_EVENTS:
         handle_record(payload)
     elif event == "stop":
@@ -265,20 +271,34 @@ def _worker_lock(cfg):
     return _state.try_lock(_state.STATE_ROOT / f".recovery-{_dest(cfg)}.lock")
 
 
-def _spawn_hook(command: str, *args: str) -> None:
+def _spawn_hook(command: str, *args: str, env: dict | None = None) -> None:
     import subprocess
 
+    extra = {"env": {**os.environ, **env}} if env else {}
     subprocess.Popen(
         ["sh", "-c", command, "sh", *args],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        **extra,
     )
 
 
+def _flags() -> str:
+    """The app flag every worker command carries, before --recover."""
+    return f" --{app.current.name}" if app.current.name != "cursor" else ""
+
+
+def _uv_env() -> dict:
+    """The Grok sandbox blocks uv's usual cache, so the plugin keeps its own."""
+    if app.current.name == "cursor":
+        return {}
+    return {"UV_CACHE_DIR": str(_state.STATE_ROOT.parent / "traceroot-uv")}
+
+
 def _start_recovery(cfg) -> None:
-    """Keep dependency startup and recovery outside Cursor's hook process."""
+    """Keep dependency startup and recovery outside the app's hook process."""
     try:
         with _worker_lock(cfg) as available:
             if not available:
@@ -289,12 +309,44 @@ def _start_recovery(cfg) -> None:
                 and time.time_ns() - starting.stat().st_mtime_ns < _WORKER_START_GRACE_S * 10**9
             ):
                 return
+            uv = _uv_env()  # the Grok sandbox blocks uv's usual cache
             _spawn_hook(
-                'uv run --quiet --script "$1" --recover || python3 "$1" --recover', str(_HOOK)
+                f'uv run --quiet --script "$1"{_flags()} --recover'
+                f' || python3 "$1"{_flags()} --recover',
+                str(_HOOK),
+                **({"env": uv} if uv else {}),
             )
             starting.touch()
     except OSError as e:
         debug_log(f"stop: could not start recovery: {type(e).__name__}")
+
+
+_WAKE_POLL_S = 0.25
+
+
+def _wake_time(wake: Path | None) -> int:
+    """When an end hook last touched the wake file, 0 if never or for Cursor."""
+    try:
+        return wake.stat().st_mtime_ns if wake else 0
+    except OSError:
+        return 0
+
+
+def _worker_sleep(seconds: float, wake: Path | None, seen: int) -> bool:
+    """Sleep, but stop early and return True when an end hook touched the wake file.
+
+    seen is the wake time from before the last pass, so a touch during that pass counts.
+    """
+    if wake is None:
+        time.sleep(seconds)
+        return False
+    end = time.monotonic() + seconds
+    while _wake_time(wake) == seen:
+        left = end - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(_WAKE_POLL_S, left))
+    return True
 
 
 def run_recovery() -> None:
@@ -310,15 +362,20 @@ def run_recovery() -> None:
         delay = 1.0
         pace = _Pace()
         more = False
+        # The Grok CLI end hook wakes a sleeping worker, so its 4 s wait is enough.
+        wake = _state.STATE_ROOT / ".wake" if app.current.name != "cursor" else None
         while deadline - time.monotonic() >= _SEND_TIMEOUT_S + 1:
             # A config file can change while the worker waits.
             current = load_config()
             if _dest(current) != dest:
                 return
+            seen = _wake_time(wake)
             _recover_lost(time.time_ns(), deadline - (_SEND_TIMEOUT_S + 1), pace)
             more = _send_pending(current, None, deadline, pace)
-            time.sleep(min(delay, max(0, deadline - time.monotonic())))
-            delay = min(delay * 2, _WORKER_MAX_DELAY_S)
+            if app.current.name != "cursor":
+                _state.drop_stale_everywhere()  # only handle_stop did it for Cursor
+            woken = _worker_sleep(min(delay, max(0, deadline - time.monotonic())), wake, seen)
+            delay = 1.0 if woken else min(delay * 2, _WORKER_MAX_DELAY_S)
         unfinished = _recover_lost(time.time_ns(), time.monotonic() + _SEND_TIMEOUT_S)
     # A parent can stop, or a turn can lose its stop, near the end of this worker's
     # lifetime, and a long turn can need more than one worker to send. Give it a fresh
@@ -360,7 +417,13 @@ def _warm_uv() -> None:
 
         _state.ensure_root()
         started.touch()
-        _spawn_hook('uv run --quiet --script "$1" && touch "$2"', hook, str(done))
+        uv = _uv_env()
+        _spawn_hook(
+            f'uv run --quiet --script "$1"{_flags()} && touch "$2"',
+            hook,
+            str(done),
+            **({"env": uv} if uv else {}),
+        )
     except Exception as e:
         # The shell runs detached, so a missing uv or a failed download does not raise here.
         # Only errors like a missing sh or an unwritable state folder do. The stop hook
@@ -591,6 +654,8 @@ def _send(cfg, rec: dict, start_until: float, live: bool = False, running: bool 
             usage=rec.get("usage"),
             live=live,
             running=running,
+            exact=rec.get("exact_zeros", False),
+            cost=rec.get("cost_total"),
         ),
         _state.load_sent(cid, key, dest),
     )
@@ -604,11 +669,18 @@ def _send(cfg, rec: dict, start_until: float, live: bool = False, running: bool 
             kept = "will try again" if live else "kept pending"
             debug_log(f"stop: send failed for turn {key}, {kept}, conversation={cid}")
             return False
-        if live or i < len(batches) - 1:
+        if live or i < len(batches) - 1 or rec.get("lost"):
             _state.add_sent(cid, key, dest, [_send_mod.sent_entry(s) for s in batch])
     if live:
         if spans:
             debug_log(f"live: sent {len(spans)} spans of turn {key}, conversation={cid}")
+        return True
+    if rec.get("lost"):
+        # The turn can go on after its lost send. Keep its key free and its sent list,
+        # so the new steps add to the same trace instead of being dropped.
+        with _state.conversation_lock(cid):
+            _state.drop_pending(cid, key)
+        debug_log(f"stop: sent lost turn {key} so far, {len(spans)} spans, conversation={cid}")
         return True
     with _state.conversation_lock(cid):
         st = _state.load_state(cid)
@@ -626,6 +698,12 @@ def _finish_subagents(cfg, rec: dict, start_until: float, pace: _Pace | None) ->
 
     Until then the worker sends what its background subagents have finished.
     """
+    if app.current.name != "cursor":
+        if not rec.get("subagent_wait"):
+            return True
+        from . import grok  # the CLI decides the token split once all subagents are over
+
+        return grok.finish_subagents(cfg, rec, start_until, pace)
     wait = rec.get("subagent_wait")
     if not wait:
         return True
@@ -748,7 +826,9 @@ def _turn_record(cfg, cid, key, turn, events, payload, stop_ns, git) -> dict:
     labels = {
         "traceroot.trace.user_id": cfg.user_id,
         "traceroot.environment": cfg.environment,
-        "cursor.version": version if isinstance(version, str) else "",
+        f"{app.current.tag}.version": version
+        if app.current.version and isinstance(version, str)
+        else "",
     }
     return {
         "conversation_id": cid,
@@ -961,6 +1041,10 @@ def _recover_chat(cid: str, now_ns: int, deadline: float, pace: _Pace | None = N
 
 
 def _recover_lost(now_ns: int, deadline: float, pace: _Pace | None = None) -> bool:
+    if app.current.name != "cursor":
+        from . import grok  # the CLI recovers from its notes, not from Cursor events
+
+        return grok.collect(now_ns, deadline, pace)
     unfinished = False
     for chat in _state.event_conversations():
         if time.monotonic() >= deadline:

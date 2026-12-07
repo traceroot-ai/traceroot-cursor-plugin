@@ -24,6 +24,11 @@ def event_ns(event: dict) -> int:
     return int(event.get("ts_ns") or 0)
 
 
+def head(text) -> str:
+    """The start of text on one line, at most 200 characters."""
+    return " ".join(str(text or "").split())[:200]
+
+
 def middle_truncate(s, max_chars: int) -> str:
     """Keep the head and tail of s within max_chars, eliding the middle."""
     if s is None:

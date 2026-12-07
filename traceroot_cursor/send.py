@@ -24,6 +24,8 @@ import json
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.id_generator import IdGenerator
 
+from . import app
+
 # The server takes 32 MiB unzipped. Smaller requests also fit the send timeout on a slow line.
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_SPANS = 1000
@@ -112,7 +114,7 @@ def collect_spans(
     ids = SeededIds(seed, sent)
     provider = TracerProvider(id_generator=ids, shutdown_on_exit=False)
     provider.add_span_processor(col)
-    build(provider.get_tracer("traceroot.cursor"), ids)
+    build(provider.get_tracer(app.current.tracer), ids)
 
     def to_send(span: ReadableSpan) -> bool:
         if span.context.span_id in ids.unfinished:

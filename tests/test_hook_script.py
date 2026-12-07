@@ -1,12 +1,14 @@
+import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from traceroot_cursor import emit
+from traceroot_cursor import app, emit
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks" / "traceroot_hook.py"
 
@@ -87,3 +89,111 @@ def test_recording_hook_works_without_third_party_packages(tmp_path, payload, fi
     assert proc.returncode == 0
     events = tmp_path / ".cursor" / "state" / "traceroot" / "c1" / "events.jsonl"
     assert json.loads(events.read_text())[field] == value
+
+
+# ---------------------------------------------------------------------------
+# Flags: --grok selects the CLI app, in any order with --recover
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def hook_main(monkeypatch, capsys):
+    """Run the real hook script's main() in this process, with its own argv and stdin."""
+    ns = runpy.run_path(str(HOOK))
+
+    def run(argv=(), stdin="{}"):
+        monkeypatch.setattr(sys, "argv", ["traceroot_hook.py", *argv])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+        assert ns["main"]() == 0
+        return capsys.readouterr().out
+
+    return run
+
+
+@pytest.mark.parametrize("argv", [("--grok", "--recover"), ("--recover", "--grok")])
+def test_recover_flags_in_any_order_reach_grok(hook_main, monkeypatch, argv):
+    seen = []
+    monkeypatch.setattr(emit, "run_recovery", lambda: seen.append(app.current.name))
+
+    assert hook_main(argv) == ""
+    assert seen == ["grok"]
+
+
+def test_recover_alone_is_still_cursor(hook_main, monkeypatch):
+    seen = []
+    monkeypatch.setattr(emit, "run_recovery", lambda: seen.append(app.current.name))
+
+    assert hook_main(("--recover",)) == ""  # the worker prints nothing, for Cursor too
+    assert seen == ["cursor"]
+
+
+def test_grok_hook_prints_nothing(hook_main, isolated):
+    out = hook_main(("--grok",), '{"hook_event_name": "PostToolUse", "sessionId": "s1"}')
+
+    assert (out, app.current.name) == ("", "grok")
+
+
+def test_grok_broken_payload_prints_nothing(hook_main):
+    assert hook_main(("--grok",), "not json") == ""
+
+
+def test_cursor_hook_still_prints_json(hook_main, isolated):
+    out = hook_main((), '{"hook_event_name": "beforeSubmitPrompt", "conversation_id": "c1"}')
+
+    assert json.loads(out) == {"continue": True}
+
+
+# ---------------------------------------------------------------------------
+# The real folders, read in a fresh process like the hook does
+# ---------------------------------------------------------------------------
+
+
+def _folders(tmp_path, *extra: str, home="") -> list[str]:
+    code = (
+        "from traceroot_cursor import app; app.use('grok');"
+        "from traceroot_cursor import config, state;"
+        "print(config.CONFIG_FILE); print(state.STATE_ROOT)"
+    )
+    env = {**os.environ, "HOME": str(tmp_path / home) if home else str(tmp_path)}
+    for name in [n for n in env if n.startswith("TRACEROOT_") or n == "GROK_HOME"]:
+        del env[name]
+    env.update(dict(pair.split("=", 1) for pair in extra))
+    return subprocess.check_output([sys.executable, "-c", code], env=env, text=True).splitlines()
+
+
+def test_grok_modules_read_the_grok_folders(tmp_path):
+    assert _folders(tmp_path) == [
+        str(tmp_path / ".grok" / "traceroot.json"),
+        str(tmp_path / ".grok" / "state" / "traceroot"),
+    ]
+
+
+def test_grok_home_replaces_the_home_folder(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    assert _folders(tmp_path, f"GROK_HOME={elsewhere}") == [
+        str(elsewhere / "traceroot.json"),
+        str(elsewhere / "state" / "traceroot"),
+    ]
+
+
+def test_grok_hooks_file_uses_only_cli_events():
+    """afterAgentThought and afterAgentResponse map to PostToolUse in the CLI,
+    so listing them would run one tool call three times."""
+    hooks = json.loads((HOOK.parent / "grok-hooks.json").read_text())["hooks"]
+
+    assert set(hooks) == {
+        "UserPromptSubmit",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "SubagentStop",
+        "Stop",
+        "StopFailure",
+        "StopCancelled",
+    }
+    # The CLI wants the command inside a group. One flat entry makes it drop the whole file.
+    command = {
+        "type": "command",
+        "command": 'python3 "${GROK_PLUGIN_ROOT}/hooks/traceroot_hook.py" --grok',
+        "timeout": 5,
+    }
+    assert all(groups == [{"hooks": [command]}] for groups in hooks.values())

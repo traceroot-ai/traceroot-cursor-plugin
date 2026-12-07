@@ -988,3 +988,45 @@ def test_expiring_worker_hands_off_child_wait(scene, exporter, worker_clock, mon
 
     assert starts == ["p1-gen"]
     assert exporter.attempts == []
+
+
+# ---------------------------------------------------------------------------
+# Child state and background detection
+# ---------------------------------------------------------------------------
+
+
+def test_is_over_grok_child_still_running():
+    """A live Grok child has a truthy stop status dict, so "over" must win."""
+    child = {"over": False, "stop": {"status": ""}, "turn": {"ended": False}}
+
+    assert subagents.is_over(child) is False
+
+
+def test_is_over_grok_child_finished():
+    assert subagents.is_over({"over": True, "stop": {}, "turn": {"ended": False}}) is True
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        {"stop": {"status": "completed"}, "turn": {"ended": False}},
+        {"stop": {}, "turn": {"ended": True}},
+    ],
+    ids=["stop-event", "ended-turn"],
+)
+def test_is_over_cursor_child_keeps_old_behavior(child):
+    assert subagents.is_over(child) is True
+
+
+@pytest.mark.parametrize(
+    ("call", "expected"),
+    [
+        ({"name": "Task", "input": {"run_in_background": True}}, True),
+        ({"name": "Task", "input": {}}, False),
+        ({"name": "spawn_subagent", "input": {}}, True),
+        ({"name": "spawn_subagent", "input": {"run_in_background": False}}, False),
+    ],
+    ids=["task-background", "task-foreground", "spawn-default", "spawn-foreground"],
+)
+def test_is_background(call, expected):
+    assert subagents.is_background(call) is expected

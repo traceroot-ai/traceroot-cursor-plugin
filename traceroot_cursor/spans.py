@@ -25,6 +25,7 @@ from collections import deque
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
+from . import app
 from .subagents import is_background, is_over
 from .text import (
     TOKEN_ATTRS,
@@ -73,14 +74,16 @@ def _same_input(event: dict, call_input) -> bool:
 def match_tool_events(turn, tool_events: list[dict]) -> dict:
     """Map (step_index, call_index) -> hook event.
 
-    Transcript tool calls carry no id. First every call takes, in order, the
-    first unused event with the same name and input, then one with the same
-    input alone, as a hook can name a tool differently. Then a call still unpaired takes an
-    event by tool name, but only when it is the one unpaired call and that is
-    the one unused event with that name. If counts then line up, the rest pair
-    by position. Events are sorted by end time, which is not call order for
-    tools that ran in parallel, so two same-name calls are never paired by name
-    or position: a span with no output beats a span with another call's output.
+    A call with an id (the CLI transcript) pairs only with the event that has
+    that tool_use_id. Cursor's calls carry no id. First every call takes, in
+    order, the first unused event with the same name and input, then one with
+    the same input alone, as a hook can name a tool differently. Then a call
+    still unpaired takes an event by tool name, but only when it is the one
+    unpaired call and that is the one unused event with that name. If counts
+    then line up, the rest pair by position. Events are sorted by end time,
+    which is not call order for tools that ran in parallel, so two same-name
+    calls are never paired by name or position: a span with no output beats a
+    span with another call's output.
     """
     unused = sorted(tool_events, key=event_ns)
     calls = {(si, ci): c for si, s in enumerate(turn.steps) for ci, c in enumerate(s.tool_calls)}
@@ -89,6 +92,15 @@ def match_tool_events(turn, tool_events: list[dict]) -> dict:
     def pair(key, i: int) -> None:
         out[key] = unused.pop(i)
         del calls[key]
+
+    for key, c in list(calls.items()):
+        if not c.get("id"):
+            continue
+        same = next((i for i, e in enumerate(unused) if e.get("tool_use_id") == c["id"]), None)
+        if same is not None:
+            pair(key, same)
+        else:
+            del calls[key]  # an id never falls back to a guess
 
     for any_name in (False, True):
         for key, c in list(calls.items()):
@@ -124,24 +136,31 @@ def _tool_times(e: dict | None, floor_ns: int) -> tuple[int, int] | None:
     return max(end - dur_ns, floor_ns), end
 
 
-def _usage_attrs(usage: dict | None, last_step: bool, running: bool = False) -> dict:
+def _usage_attrs(
+    usage: dict | None, last_step: bool, running: bool = False, exact: bool = False
+) -> dict:
     """Token attributes for one LLM span: the turn's totals on its last step, 0 on the others.
 
     traceroot sums tokens over spans and estimates them from the text of an LLM
     span that has none, so without the zeros its guesses would add to the real
-    totals. With no counts from Cursor, every span is left to that estimate.
+    totals. With no counts from the app, every span is left to that estimate.
+    exact: after a subagent split, 0 is a real count and must be sent.
     The counts come when the turn ends, so a running turn sends 0.
     """
     if running:
         return {TOKEN_ATTRS[k]: 0 for k in ("input_tokens", "output_tokens")}
-    counts = {k: v for k, v in (usage or {}).items() if type(v) is int and v > 0}
-    if not counts.get("input_tokens") and not counts.get("output_tokens"):
+    counts = {
+        k: v for k, v in (usage or {}).items() if type(v) is int and v >= 0 and (exact or v > 0)
+    }
+    if not counts or (
+        not exact and not counts.get("input_tokens") and not counts.get("output_tokens")
+    ):
         return {}
     totals = {"input_tokens": 0, "output_tokens": 0}
     if last_step:
         totals.update(counts)
     attrs = {attr: totals[k] for k, attr in TOKEN_ATTRS.items() if k in totals}
-    return {**attrs, "cursor.usage.scope": "turn"} if last_step else attrs
+    return {**attrs, f"{app.current.tag}.usage.scope": "turn"} if last_step else attrs
 
 
 def _last_text(turn) -> str | None:
@@ -181,11 +200,15 @@ def build_turn_spans(
     usage: dict | None = None,
     live: bool = False,
     running: bool = False,
+    exact: bool = False,
+    cost: float | None = None,
 ) -> int:
     """Build one turn's tree. For a subagent, sub is its record and parent its TOOL span.
 
     live: the trace is not over, so spans that can still change go in ids.unfinished.
     running: this turn itself is not over, and stop_ns is its last sign of life.
+    exact: 0 token counts are real (after a subagent split).
+    cost: the turn's cost in USD, on its last LLM span.
     """
     # A subagent's spans are named after the subagent, not after the call that started
     # it: with two calls of one prompt, which call is whose can change between builds.
@@ -222,16 +245,17 @@ def build_turn_spans(
     user_text = turn.user_text or prompt_ev.get("prompt") or ""
     final_text = _last_text(turn) or response_ev.get("text")
 
+    label = app.current.tag
     root_attrs = {OI["INPUT"]: _span_text(user_text, max_chars)}
-    root_attrs[f"cursor.{'subagent' if sub else 'turn'}.status"] = status or "unknown"
+    root_attrs[f"{label}.{'subagent' if sub else 'turn'}.status"] = status or "unknown"
     if sub:
-        root_attrs["cursor.subagent.id"] = sub["id"]
-        root_attrs["cursor.subagent.type"] = str(sub["type"] or "unknown")
+        root_attrs[f"{label}.subagent.id"] = sub["id"]
+        root_attrs[f"{label}.subagent.type"] = str(sub["type"] or "unknown")
     else:
-        root_attrs["tag.cursor"] = True
+        root_attrs[f"tag.{label}"] = True
     if final_text:
         root_attrs[OI["OUTPUT"]] = _span_text(final_text, max_chars)
-    root_name = "Cursor Subagent" if sub else "Cursor Turn"
+    root_name = app.current.subagent if sub else app.current.turn
     root = start("root", root_name, "AGENT", start_ns, root_attrs, parent)
     if live and (running or not sub):
         ids.unfinished.add(root.context.span_id)
@@ -239,7 +263,7 @@ def build_turn_spans(
     def end(span, end_ns: int) -> None:
         span.end(end_time=max(end_ns, span.start_time))  # a resent span keeps its old start
 
-    model_name = model or "cursor-agent"
+    model_name = model or app.current.agent
     boundary = extent_ns = start_ns
     input_delta: dict | None = {"role": "user", "content": user_text}
 
@@ -264,6 +288,30 @@ def build_turn_spans(
     steps = turn.steps or (
         [Step(final_text or "")] if thoughts or _usage_attrs(usage, True) else []
     )
+
+    def build_child(child, parent_span, began_ns: int, t_end: int, at_work: bool) -> int:
+        last_ns = max(map(event_ns, child["events"]), default=0)
+        model_id = child["model"]
+        return build_turn_spans(
+            tracer,
+            ids,
+            turn_from_dict(child["turn"]),
+            child["events"],
+            session_id,
+            model_name if model_id in ("", "unknown", "inherit") else str(model_id),
+            child["stop"].get("status") or child["turn"].get("status") or "",
+            event_ns(child["stop"]) or max(child.get("end_ns", 0), t_end, last_ns),
+            max_chars,
+            sub=child,
+            parent=parent_span,
+            sub_start_ns=began_ns,
+            usage=child.get("usage", child["stop"]),
+            live=live,
+            running=at_work,
+            exact=exact,
+            cost=child.get("cost_total"),
+        )
+
     for si, step in enumerate(steps):
         children = [c.get("subagent") for c in step.tool_calls]  # absent in older stored turns
         # The event of a Task in the background only says that it started.
@@ -290,27 +338,36 @@ def build_turn_spans(
             OI["MODEL"]: model_name,
             OI["GEN_MODEL"]: model_name,
             OI["OUTPUT"]: _span_text(output, max_chars),
-            **_usage_attrs(usage, last_step, running),
+            **_usage_attrs(usage, last_step, running, exact),
         }
-        step_thoughts = []
-        if last_step or any(tool_times):
-            # The last step takes all that is left: a turn built from events has one step.
-            while thoughts and (last_step or event_ns(thoughts[0]) <= llm_end):
-                thought = thoughts.popleft()
-                if last_step or event_ns(thought) >= boundary:
-                    step_thoughts.append(thought)
-        if step_thoughts:
-            llm_attrs["cursor.thinking"] = _span_text(
-                "\n".join(e["text"] for e in step_thoughts), max_chars
-            )
-            durations = [e.get("duration_ms") for e in step_thoughts]
-            durations = [v for v in durations if type(v) in (int, float) and 0 <= v < float("inf")]
-            if durations:
-                llm_attrs["cursor.thinking.duration_ms"] = sum(durations)
+        if last_step and cost is not None:
+            llm_attrs["llm.cost.total"] = cost
+        if step.thinking:
+            llm_attrs[f"{label}.thinking"] = _span_text(step.thinking, max_chars)
+        else:
+            step_thoughts = []
+            if last_step or any(tool_times):
+                # The last step takes all that is left: a turn built from events has one step.
+                while thoughts and (last_step or event_ns(thoughts[0]) <= llm_end):
+                    thought = thoughts.popleft()
+                    if last_step or event_ns(thought) >= boundary:
+                        step_thoughts.append(thought)
+            if step_thoughts:
+                llm_attrs[f"{label}.thinking"] = _span_text(
+                    "\n".join(e["text"] for e in step_thoughts), max_chars
+                )
+                durations = [e.get("duration_ms") for e in step_thoughts]
+                durations = [
+                    v for v in durations if type(v) in (int, float) and 0 <= v < float("inf")
+                ]
+                if durations:
+                    llm_attrs[f"{label}.thinking.duration_ms"] = sum(durations)
         if input_delta:
             llm_attrs[OI["INPUT"]] = _span_text(input_delta, max_chars)
         llm_span = start(f"step:{si}", model_name, "LLM", boundary, llm_attrs, root)
-        step_over = not running or (not last_step and (si < given_up or all(step_events)))
+        step_over = not running or (
+            not last_step and (app.current.live_step_ends or si < given_up or all(step_events))
+        )
         # When a subagent began is only known from its Task call's own event.
         if not (certain and step_over) or (running and sub and si == 0):
             ids.unfinished.add(llm_span.context.span_id)
@@ -320,7 +377,7 @@ def build_turn_spans(
         for ci, (call, ev, times) in enumerate(zip(step.tool_calls, step_events, tool_times)):
             t_start, t_end = times or (llm_end, llm_end)
             failed = ev.get("event") == "postToolUseFailure"
-            tool_id = str(ev.get("tool_use_id") or "")
+            tool_id = str(ev.get("tool_use_id") or call.get("id") or "")
             tool_output = ev.get("tool_output")
             if failed:
                 tool_output = tool_output or ev.get("error_message") or ev.get("error")
@@ -347,26 +404,7 @@ def build_turn_spans(
             tool_end = t_end
             child = children[ci]
             if child:
-                last_ns = max(map(event_ns, child["events"]), default=0)
-                model_id = child["model"]
-                child_end = build_turn_spans(
-                    tracer,
-                    ids,
-                    turn_from_dict(child["turn"]),
-                    child["events"],
-                    session_id,
-                    model_name if model_id in ("", "unknown", "inherit") else str(model_id),
-                    child["stop"].get("status") or child["turn"].get("status") or "",
-                    event_ns(child["stop"]) or max(child.get("end_ns", 0), t_end, last_ns),
-                    max_chars,
-                    sub=child,
-                    parent=tool_span,
-                    sub_start_ns=t_start,
-                    usage=child["stop"],
-                    live=live,
-                    running=at_work[ci],
-                )
-                tool_end = max(t_end, child_end)
+                tool_end = max(t_end, build_child(child, tool_span, t_start, t_end, at_work[ci]))
             end(tool_span, tool_end)
             extent_ns = max(extent_ns, tool_end)
             boundary = max(boundary, t_end)
@@ -376,8 +414,13 @@ def build_turn_spans(
         certain = certain and step_over
         input_delta = {"role": "tool", "tool_results": results} if results else None
 
+    # Subagents with no sure tool call go straight under the turn.
+    for child in getattr(turn, "subagents", None) or []:
+        extent_ns = max(extent_ns, build_child(child, root, start_ns, start_ns, not is_over(child)))
+
     if status == "error":
-        root.set_status(Status(StatusCode.ERROR, f"{root_name} ended with status=error"))
+        reason = (sub or {}).get("error") or f"{root_name} ended with status=error"
+        root.set_status(Status(StatusCode.ERROR, reason))
     end_ns = max(stop_ns, final_ns, boundary, extent_ns)
     end(root, end_ns)
     return end_ns

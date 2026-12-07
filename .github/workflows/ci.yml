@@ -55,3 +55,13 @@ jobs:
           echo '{"hook_event_name":"postToolUse","conversation_id":"ci","tool_name":"Shell","tool_output":"x"}' \
             | uv run --no-project --python 3.9 python hooks/traceroot_hook.py
           grep -q '"tool_name": "Shell"' "$HOME/.cursor/state/traceroot/ci/events.jsonl"
+
+      - name: Grok CLI hook runs on Python 3.9
+        env:
+          HOME: ${{ runner.temp }}/grok-home
+        run: |
+          mkdir -p "$HOME/.grok"
+          echo '{"api_key": "tr-ci", "host_url": "http://127.0.0.1:9"}' > "$HOME/.grok/traceroot.json"
+          echo '{"hook_event_name":"UserPromptSubmit","sessionId":"ci","promptId":"t1","prompt":"hi","cwd":"/"}' \
+            | uv run --no-project --python 3.9 python hooks/traceroot_hook.py --grok
+          grep -rq '"prompt": "hi"' "$HOME/.grok/state/traceroot/ci"
