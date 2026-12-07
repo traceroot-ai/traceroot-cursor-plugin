@@ -1728,3 +1728,17 @@ def test_no_cleartext_warning_for_https_local_or_malformed_host(host, exporter, 
 
     assert len(exporter.attempts) == 1
     assert "not https" not in debug_text()
+
+
+def test_finished_turn_reads_parent_transcript_once_before_recovery(exporter, clock, monkeypatch):
+    """Recovery may read it again later, so count the reads up to where recovery starts."""
+    reads = []
+    read_records = emit._t.read_records
+    monkeypatch.setattr(emit._t, "read_records", lambda p: reads.append(p) or read_records(p))
+    seen = []
+    monkeypatch.setattr(emit, "_recover_lost", lambda *a, **k: seen.append(len(reads)))
+    record_turn("g2")
+
+    emit.dispatch(stop("g2", transcript_path=str(FIXTURE), status="completed", model="gpt-5"))
+
+    assert seen == [1]

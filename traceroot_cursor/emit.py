@@ -169,21 +169,6 @@ def _dest(cfg) -> str:
     return hashlib.sha256(f"{cfg.host_url.rstrip('/')}\n{cfg.api_key}".encode()).hexdigest()[:16]
 
 
-def _warn_if_cleartext(cfg) -> None:
-    """Log once per send when the key and traces would cross the network unencrypted."""
-    try:
-        url = urlsplit(cfg.host_url)
-        remote = url.scheme.lower() == "http" and url.hostname not in (
-            "localhost",
-            "127.0.0.1",
-            "::1",
-        )
-    except ValueError:
-        return
-    if remote:
-        debug_log("send: host_url is not https, so the API key and traces are sent unencrypted")
-
-
 def _export(cfg, spans) -> bool:
     """Post spans; True only if the server accepted them.
 
@@ -195,7 +180,13 @@ def _export(cfg, spans) -> bool:
     # The exporter logs each retry to stderr; failures go to debug.log below instead.
     logging.getLogger("opentelemetry").setLevel(logging.CRITICAL)
     result: list = []
-    _warn_if_cleartext(cfg)
+    # Log once per send when the key and traces would cross the network unencrypted.
+    try:
+        url = urlsplit(cfg.host_url)
+        if url.scheme.lower() == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
+            debug_log("send: host_url is not https, so the API key and traces are sent unencrypted")
+    except ValueError:
+        pass
 
     def post():
         exp = _exporter(cfg)
@@ -489,7 +480,7 @@ def _last_text(turn: _t.Turn) -> str:
     return turn.steps[-1].text.strip() if turn.steps else ""
 
 
-def _read_settled(tpath: str, prompt: tuple, want: tuple, st) -> _t.Turn | None:
+def _read_settled(tpath: str, prompt: tuple, want: tuple, st) -> tuple[_t.Turn | None, list]:
     """Read this turn from the transcript, waiting up to _SETTLE_TIMEOUT_S for it.
 
     Cursor can fire stop before the transcript has this turn's lines. Two waits:
@@ -504,18 +495,20 @@ def _read_settled(tpath: str, prompt: tuple, want: tuple, st) -> _t.Turn | None:
        Cursor build that writes no markers and sent no response text gives
        nothing to wait for.
 
-    Returns None if this turn never shows up, so the caller builds the turn
-    from hook events instead.
+    Returns (turn, turns): turns is every turn of the last read, for _mark_sent.
+    The turn is None if this turn never shows up, so the caller builds it from
+    hook events instead.
     """
     deadline = time.monotonic() + _SETTLE_TIMEOUT_S
     while True:
         records = _t.read_records(tpath)
-        turn = _find_turn(_t.all_turns(records), prompt, want, st)
+        turns = _t.all_turns(records)
+        turn = _find_turn(turns, prompt, want, st)
         if turn and (
             turn.ended
             or (_matches(_last_text(turn), *want) if want[0] else not _t.has_turn_markers(records))
         ):
-            return turn
+            return turn, turns
         if time.monotonic() >= deadline:
             debug_log(
                 f"stop: turn still unfinished after {_SETTLE_TIMEOUT_S:g}s, sending what is on disk"
@@ -523,7 +516,7 @@ def _read_settled(tpath: str, prompt: tuple, want: tuple, st) -> _t.Turn | None:
                 else "stop: transcript has no line for this turn's prompt after "
                 f"{_SETTLE_TIMEOUT_S:g}s, building the turn from hook events"
             )
-            return turn
+            return turn, turns
         time.sleep(_SETTLE_POLL_S)
 
 
@@ -749,24 +742,14 @@ def _turn_key(gid, turn: _t.Turn, start_ns: int) -> str:
     return f"events-{start_ns}" if turn.index < 0 else _line_key(turn)
 
 
-def _claim(st, settled: _t.Turn | None) -> None:
-    """Remember which transcript turn was used, so no other turn gets its steps."""
-    if settled:
-        st.claimed_turns = (st.claimed_turns + [_line_key(settled)])[-500:]
-
-
-def _labels(cfg, payload: dict) -> dict:
-    """Attributes for every span, so a trace is labelled before its root arrives."""
+def _turn_record(cfg, cid, key, turn, events, payload, stop_ns, git) -> dict:
+    # Attributes for every span, so a trace is labelled before its root arrives.
     version = payload.get("cursor_version")
     labels = {
         "traceroot.trace.user_id": cfg.user_id,
         "traceroot.environment": cfg.environment,
         "cursor.version": version if isinstance(version, str) else "",
     }
-    return {k: v for k, v in labels.items() if v}
-
-
-def _turn_record(cfg, cid, key, turn, events, payload, stop_ns, git) -> dict:
     return {
         "conversation_id": cid,
         "key": key,
@@ -776,14 +759,24 @@ def _turn_record(cfg, cid, key, turn, events, payload, stop_ns, git) -> dict:
         "status": payload.get("status") or "",
         "stop_ns": stop_ns,
         "git": list(git),
-        "labels": _labels(cfg, payload),
+        "labels": {k: v for k, v in labels.items() if v},
         "workspace_roots": payload.get("workspace_roots"),
         "dest": _dest(cfg),
     }
 
 
-def _queue_turn(cfg, cid, key, turn, events, payload, stop_ns, git, subagent_wait=None) -> dict:
-    """Store the trace before consuming its events or attempting a send."""
+def _queue_turn(
+    cfg, cid, st, key, turn, settled, events, payload, stop_ns, git, subagent_wait=None
+) -> dict | None:
+    """Store the trace before consuming its events or attempting a send.
+
+    Returns None if the turn was already sent or is pending. Otherwise it also
+    remembers the transcript turn it used, so no other turn gets its steps.
+    Call with the conversation lock held. The caller saves st before it drops
+    the events.
+    """
+    if key in st.emitted_keys or _state.has_pending(cid, key):
+        return None
     rec = _turn_record(cfg, cid, key, turn, events, payload, stop_ns, git)
     if subagent_wait:
         rec["subagent_wait"] = subagent_wait
@@ -792,6 +785,8 @@ def _queue_turn(cfg, cid, key, turn, events, payload, stop_ns, git, subagent_wai
             rec.setdefault("usage", {})[field] = payload[field]
     for old in _state.save_pending(cid, key, rec):
         debug_log(f"stop: dropped turn {old}, over {_state.PENDING_MAX} unsent")
+    if settled:
+        st.claimed_turns = (st.claimed_turns + [_line_key(settled)])[-500:]
     return rec
 
 
@@ -951,12 +946,10 @@ def _recover_chat(cid: str, now_ns: int, deadline: float, pace: _Pace | None = N
                 continue  # another stop already took this turn
             if settled and _line_key(settled) in st.claimed_turns:
                 continue  # another turn took this transcript turn during preparation
-            if key not in st.emitted_keys and not _state.has_pending(cid, key):
-                metadata = {**start, "status": turn.status}
-                wait = _subagent_wait(path, gid, now_ns) if waiting else None
-                _queue_turn(cfg, cid, key, turn, mine, metadata, stop_ns, git, wait)
+            metadata = {**start, "status": turn.status}
+            wait = _subagent_wait(path, gid, now_ns) if waiting else None
+            if _queue_turn(cfg, cid, st, key, turn, settled, mine, metadata, stop_ns, git, wait):
                 unfinished = True
-                _claim(st, settled)
                 if settled and settled.index > st.last_turn_index:
                     _mark_sent(st, settled, turns, ("", False))
             st.newest_start_ns = max(st.newest_start_ns, start_ns)
@@ -1009,10 +1002,9 @@ def handle_stop(payload: dict) -> None:
     # Slow work stays outside the lock: the next prompt's beforeSubmitPrompt blocks
     # Cursor and waits on it with a 5s timeout. Polling the transcript, importing
     # traceroot for git and parsing a long transcript can each take seconds.
-    settled = _read_settled(tpath, prompt, want, before) if tpath else None
+    settled, on_disk = _read_settled(tpath, prompt, want, before) if tpath else (None, [])
     used, waiting = _attach_settled_subagents(settled, mine, tpath, stop_ns)
     git = _resolve_git(payload, before)
-    on_disk = _t.all_turns(_t.read_records(tpath)) if tpath else []
 
     with _state.conversation_lock(cid):
         st = _state.load_state(cid)
@@ -1020,11 +1012,10 @@ def handle_stop(payload: dict) -> None:
         turn = settled or _turn_from_events(mine)
         if turn is not None:
             key = _turn_key(gid, turn, min(map(event_ns, mine), default=stop_ns))
-            if key not in st.emitted_keys and not _state.has_pending(cid, key):
-                wait = _subagent_wait(tpath, gid, stop_ns) if waiting else None
-                rec = _queue_turn(cfg, cid, key, turn, mine, payload, stop_ns, git, wait)
+            wait = _subagent_wait(tpath, gid, stop_ns) if waiting else None
+            rec = _queue_turn(cfg, cid, st, key, turn, settled, mine, payload, stop_ns, git, wait)
+            if rec:
                 st.git_repo, st.git_ref = before.git_repo, before.git_ref
-                _claim(st, settled)
                 if tpath:
                     _mark_sent(st, settled, on_disk, prompt)
         starts = [event_ns(e) for e in mine if e.get("event") == "beforeSubmitPrompt"]
