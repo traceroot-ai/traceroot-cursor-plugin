@@ -71,6 +71,19 @@ def test_key_of_the_app_being_built_does_not_take_cursor_turns(monkeypatch):
     assert (cfg.api_key, cfg.host_url) == ("named-key", "http://named")
 
 
+@pytest.mark.parametrize("where", ["file", "env"])
+def test_cursor_key_never_goes_to_the_host_of_the_app_being_built(monkeypatch, where):
+    """The host has a default, so a user can set only the key."""
+    monkeypatch.setenv("TRACEROOT_API_KEY", "app-key")
+    monkeypatch.setenv("TRACEROOT_HOST_URL", "http://app")
+    if where == "file":
+        mine(api_key="cursor-key")
+    else:
+        monkeypatch.setenv("TRACEROOT_CURSOR_API_KEY", "cursor-key")
+    cfg = config.load_config()
+    assert (cfg.api_key, cfg.host_url) == ("cursor-key", "https://app.traceroot.ai")
+
+
 def test_shared_variables_work_without_a_file(monkeypatch):
     monkeypatch.setenv("TRACEROOT_HOST_URL", "http://self-hosted")
     cfg = config.load_config()

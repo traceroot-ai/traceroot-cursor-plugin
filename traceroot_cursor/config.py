@@ -3,7 +3,8 @@
 The more a setting is about Cursor, the more it counts: TRACEROOT_CURSOR_* env
 vars, then ~/.cursor/traceroot.json, then the TRACEROOT_* env vars. Those last
 ones are shared with the app being built, whose key must not pull Cursor turns
-into the app's project.
+into the app's project. For the same reason, TRACEROOT_HOST_URL counts only
+together with TRACEROOT_API_KEY.
 
 A folder can hold its own .cursor/traceroot.json. It can switch tracing and label
 traces, nothing else: a cloned repo must not decide where prompts are sent.
@@ -95,12 +96,13 @@ def load_config(folders=None) -> Config:
     # Off wins. Only the user's own file is a default that a folder can turn back on,
     # and not if it cannot be read: its key is gone too, and the app's would be used.
     off = own is None or any(map(is_off, [*switches, env("TRACEROOT_ENABLED")]))
+    cursor_key = _first(env("TRACEROOT_CURSOR_API_KEY"), f.get("api_key"))
     return Config(
-        api_key=_first(env("TRACEROOT_CURSOR_API_KEY"), f.get("api_key"), env("TRACEROOT_API_KEY")),
+        api_key=cursor_key or _first(env("TRACEROOT_API_KEY")),
         host_url=_first(
             env("TRACEROOT_CURSOR_HOST_URL"),
             f.get("host_url"),
-            env("TRACEROOT_HOST_URL"),
+            None if cursor_key else env("TRACEROOT_HOST_URL"),
             "https://app.traceroot.ai",
         ),
         max_chars=max_chars,

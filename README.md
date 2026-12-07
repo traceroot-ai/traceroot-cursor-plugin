@@ -51,7 +51,7 @@ Cursor counts tokens per turn, not per model step. The turn's totals go on its l
    { "api_key": "tr-...", "host_url": "https://app.traceroot.ai" }
    ```
 
-   The file wins over `TRACEROOT_API_KEY` and `TRACEROOT_HOST_URL`, so the key of an app you are building does not pull your Cursor turns into that app's project.
+   The file wins over `TRACEROOT_API_KEY` and `TRACEROOT_HOST_URL`, so the key of an app you are building does not pull your Cursor turns into that app's project. `TRACEROOT_HOST_URL` counts only when the key comes from `TRACEROOT_API_KEY`. If you self-host, put `host_url` next to your key.
    Cursor started from the Dock does not see shell env vars, so the file is the safer choice.
 3. Copy this repo to `~/.cursor/plugins/local/traceroot-observability`, then run **Developer: Reload Window**.
 
@@ -64,7 +64,7 @@ These go in `~/.cursor/traceroot.json` or in env vars. For a setting in more tha
 | Key | Where, first wins | Default | Meaning |
 |---|---|---|---|
 | `api_key` | `TRACEROOT_CURSOR_API_KEY`, file, `TRACEROOT_API_KEY` | none | Required. No key, no tracing |
-| `host_url` | `TRACEROOT_CURSOR_HOST_URL`, file, `TRACEROOT_HOST_URL` | `https://app.traceroot.ai` | traceroot host |
+| `host_url` | `TRACEROOT_CURSOR_HOST_URL`, file, `TRACEROOT_HOST_URL` (only with `TRACEROOT_API_KEY`) | `https://app.traceroot.ai` | traceroot host |
 | `user_id` | `TRACEROOT_CURSOR_USER_ID`, folder file, file | none | Your name on the Users page |
 | `environment` | folder file, file, `TRACEROOT_ENVIRONMENT` | none | Environment label on the trace |
 | `enabled` | see below | `true` | `false`, `0`, `no` or `off` turns tracing off |
