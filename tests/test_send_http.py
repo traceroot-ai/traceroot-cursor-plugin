@@ -1,13 +1,9 @@
 """The real OTLP exporter against a local HTTP server: what the stop hook posts
 and how the server's answer decides whether a turn stays pending."""
 
-import gzip
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 from traceroot_cursor import emit, state
 
@@ -15,33 +11,10 @@ CID = "c1"
 
 
 @pytest.fixture
-def server(isolated, monkeypatch):
-    """Local stand-in for traceroot. Set `status` to choose the answer."""
-    got: list[dict] = []
-
-    class Handler(BaseHTTPRequestHandler):
-        status = 200
-
-        def do_POST(self):
-            body = self.rfile.read(int(self.headers["Content-Length"]))
-            if self.headers.get("Content-Encoding") == "gzip":
-                body = gzip.decompress(body)
-            req = ExportTraceServiceRequest()
-            req.ParseFromString(body)
-            got.append({"path": self.path, "auth": self.headers["Authorization"], "req": req})
-            self.send_response(Handler.status)
-            self.end_headers()
-
-        def log_message(self, *args):
-            pass
-
-    srv = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    monkeypatch.setenv("TRACEROOT_HOST_URL", f"http://127.0.0.1:{srv.server_port}/")
+def server(isolated, traceroot_server, monkeypatch):
+    monkeypatch.setenv("TRACEROOT_HOST_URL", traceroot_server.url + "/")
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("o/r", "abc"))
-    yield Handler, got
-    srv.shutdown()
-    srv.server_close()
+    return traceroot_server.handler, traceroot_server.got
 
 
 def turn(gid, text):

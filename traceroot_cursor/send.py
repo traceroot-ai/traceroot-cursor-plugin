@@ -57,9 +57,10 @@ class SeededIds(IdGenerator):
 
 
 class _Collect(SpanProcessor):
-    def __init__(self, git: tuple):
+    def __init__(self, git: tuple, labels: dict):
         self.spans: list[ReadableSpan] = []
         self._git = git
+        self._labels = labels
         self._paths: dict[int, tuple[list, list]] = {}
 
     def on_start(self, span, parent_context=None) -> None:
@@ -72,6 +73,7 @@ class _Collect(SpanProcessor):
         self._paths[span.context.span_id] = (path, ids)
         span.set_attribute("traceroot.span.path", path)
         span.set_attribute("traceroot.span.ids_path", ids)
+        span.set_attributes(self._labels)
         for name, value in zip(("repo", "ref"), self._git):
             if value:
                 span.set_attribute(f"traceroot.git.{name}", value)
@@ -98,13 +100,15 @@ def sent_entry(span: ReadableSpan) -> dict:
     }
 
 
-def collect_spans(seed: str, git: tuple, build, sent: dict | None = None) -> list[ReadableSpan]:
+def collect_spans(
+    seed: str, git: tuple, labels: dict, build, sent: dict | None = None
+) -> list[ReadableSpan]:
     """Run build(tracer, ids) and return the finished spans to send, in end order.
 
     sent maps a span id to its sent_entry, for spans the server already has.
     """
     sent = sent or {}
-    col = _Collect(git)
+    col = _Collect(git, labels)
     ids = SeededIds(seed, sent)
     provider = TracerProvider(id_generator=ids, shutdown_on_exit=False)
     provider.add_span_processor(col)

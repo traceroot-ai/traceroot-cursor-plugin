@@ -712,7 +712,7 @@ def test_out_of_time_skips_retries(exporter, clock, monkeypatch):
 
 @pytest.mark.parametrize("where", ["env", "file"])
 def test_disabled_sends_nothing(exporter, clock, monkeypatch, where):
-    """TRACEROOT_ENABLED=false is how a user keeps a private repo out of traceroot."""
+    """The switch for every folder. test_config.py covers the one for a single folder."""
     if where == "env":
         monkeypatch.setenv("TRACEROOT_ENABLED", "false")
     else:

@@ -17,8 +17,8 @@ Cursor runs `hooks/traceroot_hook.py` on seven hook events:
 
 | Hook | What the plugin does |
 |---|---|
-| `beforeSubmitPrompt` | Saves the turn start time |
-| `postToolUse`, `postToolUseFailure` | Saves the tool output, duration and error |
+| `beforeSubmitPrompt` | Saves the prompt and the turn start time |
+| `postToolUse`, `postToolUseFailure` | Saves the tool input, output, duration and error |
 | `afterAgentThought` | Saves the model's thinking text and duration |
 | `afterAgentResponse` | Saves the final answer text |
 | `subagentStop` | Saves the subagent's end time, status and summary |
@@ -28,11 +28,11 @@ Cursor's transcript lists the prompt, the model's text and its tool calls. It ha
 
 A turn that runs longer than a minute is sent in pieces, so a long run is not lost if it never finishes. About every 30 seconds, a background worker sends the steps that are done. The root span goes last, when the turn ends, because traceroot reads it as "this trace is done". The plugin writes down which spans traceroot accepted, so each piece goes on where the last one stopped. Big turns are split into requests of about 2 MB. Live sending needs Cursor's transcript and a generation id. Without them, the whole turn is sent at `stop`.
 
-A subagent has its own transcript, in `<conversation_id>/subagents/`. At `stop`, the plugin finds it by the `Task` call's prompt and puts its steps under that call, in the same trace. Subagents of subagents nest the same way, up to 32 levels deep. A subagent the plugin cannot find or read is left out, and the rest of the turn is still sent.
+A subagent has its own transcript, in `<conversation_id>/subagents/`. The plugin finds it by the `Task` call's prompt and puts its steps under that call, in the same trace. Subagents of subagents nest the same way, up to 32 levels deep. A subagent the plugin cannot find or read is left out, and the rest of the turn is still sent.
 
 Cursor can fire `stop` before the transcript has this turn's lines. The plugin waits up to 2 seconds until the transcript's last turn has this turn's prompt and is finished. If the prompt never shows up, it builds the trace from the saved hook events instead, so it never sends the previous turn by mistake.
 
-A turn counts as sent only when traceroot accepts it. If the send fails (offline, server error, timeout), the turn stays in `pending/` and the next `stop` in any conversation sends it again, for up to 7 days. A resend reuses the same span ids, so traceroot keeps one copy. Tracing never blocks Cursor: every error is swallowed and the hook always exits 0.
+A turn counts as sent only when traceroot accepts it. If the send fails (offline, server error, timeout), the turn stays in `pending/`. The background worker and the next `stop` in any conversation send it again, for up to 7 days. A resend reuses the same span ids, so traceroot keeps one copy. Tracing never blocks Cursor: every error is swallowed and the hook always exits 0.
 
 If Cursor misses a stop, a background worker or the next stop in any chat can recover the turn. Recovery starts when a newer turn in the same chat has started working, or when the transcript shows the turn ended. Both need a quiet minute first, so a late stop can still bring its token counts. Recovered turns use the saved hook data and matching transcript. Usage-limit errors show as errors and user cancellations show as aborted. The server estimates token counts for recovered turns. Recovery uses the same pending queue and deduplicates late stops.
 
@@ -51,7 +51,7 @@ Cursor counts tokens per turn, not per model step. The turn's totals go on its l
    { "api_key": "tr-...", "host_url": "https://app.traceroot.ai" }
    ```
 
-   Env vars `TRACEROOT_API_KEY` and `TRACEROOT_HOST_URL` win over the file.
+   The file wins over `TRACEROOT_API_KEY` and `TRACEROOT_HOST_URL`, so the key of an app you are building does not pull your Cursor turns into that app's project.
    Cursor started from the Dock does not see shell env vars, so the file is the safer choice.
 3. Copy this repo to `~/.cursor/plugins/local/traceroot-observability`, then run **Developer: Reload Window**.
 
@@ -59,13 +59,31 @@ The `stop` hook uses [`uv`](https://docs.astral.sh/uv/) to install `traceroot` o
 
 ## Config
 
-| Key (file / env) | Default | Meaning |
-|---|---|---|
-| `api_key` / `TRACEROOT_API_KEY` | none | Required. No key, no tracing |
-| `host_url` / `TRACEROOT_HOST_URL` | `https://app.traceroot.ai` | traceroot host |
-| `max_chars` / `TRACEROOT_PLUGIN_MAX_CHARS` | `20000` | Truncate each input/output, middle elided |
-| `debug` / `TRACEROOT_PLUGIN_DEBUG` | `false` | Log to `~/.cursor/state/traceroot/debug.log` |
-| `enabled` / `TRACEROOT_ENABLED` | `true` | `false`, `0`, `no` or `off` turns tracing off |
+These go in `~/.cursor/traceroot.json` or in env vars. For a setting in more than one place, the first place in its row wins.
+
+| Key | Where, first wins | Default | Meaning |
+|---|---|---|---|
+| `api_key` | `TRACEROOT_CURSOR_API_KEY`, file, `TRACEROOT_API_KEY` | none | Required. No key, no tracing |
+| `host_url` | `TRACEROOT_CURSOR_HOST_URL`, file, `TRACEROOT_HOST_URL` | `https://app.traceroot.ai` | traceroot host |
+| `user_id` | `TRACEROOT_CURSOR_USER_ID`, folder file, file | none | Your name on the Users page |
+| `environment` | folder file, file, `TRACEROOT_ENVIRONMENT` | none | Environment label on the trace |
+| `enabled` | see below | `true` | `false`, `0`, `no` or `off` turns tracing off |
+| `max_chars` | `TRACEROOT_PLUGIN_MAX_CHARS`, file | `20000` | Truncate each input/output, middle elided |
+| `debug` | `TRACEROOT_PLUGIN_DEBUG`, file | `false` | Log to `~/.cursor/state/traceroot/debug.log` |
+
+### Settings for one folder
+
+A folder can have its own `.cursor/traceroot.json`. To keep a private repo out of traceroot:
+
+```json
+{ "enabled": false }
+```
+
+- It counts for that folder and everything inside it. Commit it, or git worktrees and other clones will not have it.
+- It can set `enabled`, `user_id` and `environment`. A key or host in it is ignored, so a cloned repo cannot choose where your prompts go.
+- Off wins. If any open folder or `TRACEROOT_ENABLED` says off, nothing is saved or sent.
+- `"enabled": true` in a folder turns tracing on there when `~/.cursor/traceroot.json` says off. Use this to trace only some repos.
+- A settings file that cannot be read counts as off. If it is `~/.cursor/traceroot.json`, tracing is off everywhere.
 
 ## Develop
 
@@ -88,3 +106,4 @@ echo '{"hook_event_name":"stop","conversation_id":"c1","generation_id":"g1","tra
 - If a background subagent is still running when its parent stops, the worker keeps sending its finished steps. After 30 minutes with no sign of work, the trace is closed with the steps available. A subagent that was never seen at work gets about a minute.
 - Subagent steps when Cursor writes no transcript. The `Task` call itself still shows.
 - Token counts for each model step. Cursor gives hooks only the turn's total.
+- Windows. It is not tested, and the background worker needs `sh`.

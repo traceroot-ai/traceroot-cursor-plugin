@@ -70,7 +70,7 @@ _KEEP_FIELDS = (
 )
 _EXTRA_FIELDS = {
     # Keep metadata stop would bring in case the hook never comes.
-    "beforeSubmitPrompt": ("model", "model_id", "workspace_roots"),
+    "beforeSubmitPrompt": ("model", "model_id", "workspace_roots", "cursor_version"),
     "afterAgentThought": ("duration_ms",),
     "subagentStop": (
         "subagent_id",
@@ -210,7 +210,7 @@ def handle_record(payload: dict) -> None:
     cid = payload.get("conversation_id")
     if event == "subagentStop":
         cid = payload.get("parent_agent_id") or cid
-    cfg = load_config()
+    cfg = load_config(payload.get("workspace_roots"))
     if not cid or not cfg.api_key or not cfg.enabled:
         return
     if event == "afterAgentThought":
@@ -290,8 +290,9 @@ def _start_recovery(cfg) -> None:
 
 
 def run_recovery() -> None:
+    # Whether tracing is on is up to each turn's folder, so it is checked per turn.
     cfg = load_config()
-    if not cfg.enabled or not cfg.api_key:
+    if not cfg.api_key:
         return
     dest = _dest(cfg)
     with _worker_lock(cfg) as acquired:
@@ -304,13 +305,13 @@ def run_recovery() -> None:
         while deadline - time.monotonic() >= _SEND_TIMEOUT_S + 1:
             # A config file can change while the worker waits.
             current = load_config()
-            if not current.enabled or _dest(current) != dest:
+            if _dest(current) != dest:
                 return
-            _recover_lost(current, time.time_ns(), deadline - (_SEND_TIMEOUT_S + 1), pace)
+            _recover_lost(time.time_ns(), deadline - (_SEND_TIMEOUT_S + 1), pace)
             more = _send_pending(current, None, deadline, pace)
             time.sleep(min(delay, max(0, deadline - time.monotonic())))
             delay = min(delay * 2, _WORKER_MAX_DELAY_S)
-        unfinished = _recover_lost(current, time.time_ns(), time.monotonic() + _SEND_TIMEOUT_S)
+        unfinished = _recover_lost(time.time_ns(), time.monotonic() + _SEND_TIMEOUT_S)
     # A parent can stop, or a turn can lose its stop, near the end of this worker's
     # lifetime, and a long turn can need more than one worker to send. Give it a fresh
     # worker, without restarting the clock for ordinary failures.
@@ -563,6 +564,7 @@ def _send(cfg, rec: dict, start_until: float, live: bool = False, running: bool 
     spans = _send_mod.collect_spans(
         f"{cid}:{key}",
         tuple(rec["git"]),
+        rec.get("labels") or {},  # like usage, absent in turns stored by older versions
         lambda tracer, ids: _s.build_turn_spans(
             tracer,
             ids,
@@ -573,7 +575,7 @@ def _send(cfg, rec: dict, start_until: float, live: bool = False, running: bool 
             status=rec["status"],
             stop_ns=rec["stop_ns"],
             max_chars=cfg.max_chars,
-            usage=rec.get("usage"),  # absent in turns stored by older versions
+            usage=rec.get("usage"),
             live=live,
             running=running,
         ),
@@ -677,6 +679,8 @@ def _send_pending(cfg, first: dict | None, deadline: float, pace: _Pace | None =
         is_retry = rec is not first
         if retries >= _RETRY_PER_STOP:
             return False
+        if is_retry and not load_config(rec.get("workspace_roots")).enabled:
+            continue  # switched off since
         if is_retry and time.monotonic() > start_until:
             debug_log("stop: out of time, older unsent turns wait for the next stop")
             return True
@@ -731,6 +735,17 @@ def _claim(st, settled: _t.Turn | None) -> None:
         st.claimed_turns = (st.claimed_turns + [_line_key(settled)])[-500:]
 
 
+def _labels(cfg, payload: dict) -> dict:
+    """Attributes for every span, so a trace is labelled before its root arrives."""
+    version = payload.get("cursor_version")
+    labels = {
+        "traceroot.trace.user_id": cfg.user_id,
+        "traceroot.environment": cfg.environment,
+        "cursor.version": version if isinstance(version, str) else "",
+    }
+    return {k: v for k, v in labels.items() if v}
+
+
 def _turn_record(cfg, cid, key, turn, events, payload, stop_ns, git) -> dict:
     return {
         "conversation_id": cid,
@@ -741,6 +756,8 @@ def _turn_record(cfg, cid, key, turn, events, payload, stop_ns, git) -> dict:
         "status": payload.get("status") or "",
         "stop_ns": stop_ns,
         "git": list(git),
+        "labels": _labels(cfg, payload),
+        "workspace_roots": payload.get("workspace_roots"),
         "dest": _dest(cfg),
     }
 
@@ -806,7 +823,7 @@ def _send_live(cfg, cid, turn, events, start: dict, path: Path, now_ns: int, unt
         _send(cfg, rec, until, live=True, running=True)
 
 
-def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, pace: _Pace | None = None) -> bool:
+def _recover_chat(cid: str, now_ns: int, deadline: float, pace: _Pace | None = None) -> bool:
     """Queue this chat's lost turns. True if one was queued or is still in its quiet minute.
 
     With a pace (the worker), a long turn that still runs is sent as far as it got.
@@ -820,6 +837,10 @@ def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, pace: _Pace | Non
     for start, following in zip(starts, starts[1:] + [None]):
         if time.monotonic() >= deadline:
             return unfinished
+        # The worker and a stop look at every chat, so this one can be another folder's.
+        cfg = load_config(start.get("workspace_roots"))
+        if not cfg.enabled or not cfg.api_key:
+            continue
         start_ns = event_ns(start)
         # A stop can already have taken the newer turn's events.
         taken_ns = st.newest_start_ns if st.newest_start_ns > start_ns else None
@@ -911,10 +932,7 @@ def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, pace: _Pace | Non
             if settled and _line_key(settled) in st.claimed_turns:
                 continue  # another turn took this transcript turn during preparation
             if key not in st.emitted_keys and not _state.has_pending(cid, key):
-                metadata = {
-                    "model": start.get("model_id") or start.get("model"),
-                    "status": turn.status,
-                }
+                metadata = {**start, "status": turn.status}
                 wait = _subagent_wait(path, gid, now_ns) if waiting else None
                 _queue_turn(cfg, cid, key, turn, mine, metadata, stop_ns, git, wait)
                 unfinished = True
@@ -929,7 +947,7 @@ def _recover_chat(cfg, cid: str, now_ns: int, deadline: float, pace: _Pace | Non
     return unfinished
 
 
-def _recover_lost(cfg, now_ns: int, deadline: float, pace: _Pace | None = None) -> bool:
+def _recover_lost(now_ns: int, deadline: float, pace: _Pace | None = None) -> bool:
     unfinished = False
     for chat in _state.event_conversations():
         if time.monotonic() >= deadline:
@@ -938,7 +956,7 @@ def _recover_lost(cfg, now_ns: int, deadline: float, pace: _Pace | None = None) 
             continue
         began = time.monotonic()
         try:
-            unfinished |= _recover_chat(cfg, chat, now_ns, deadline, pace)
+            unfinished |= _recover_chat(chat, now_ns, deadline, pace)
         except Exception as e:
             debug_log(f"stop: recovery failed for conversation={chat}: {type(e).__name__}")
         if pace:
@@ -952,7 +970,7 @@ def _subagent_wait(path, gid, now_ns):
 
 def handle_stop(payload: dict) -> None:
     deadline = time.monotonic() + _STOP_BUDGET_S
-    cfg = load_config()
+    cfg = load_config(payload.get("workspace_roots"))
     cid = payload.get("conversation_id")
     if not cid or not cfg.api_key or not cfg.enabled:
         return
@@ -996,7 +1014,7 @@ def handle_stop(payload: dict) -> None:
 
     if rec and not waiting:
         forget_events(used)
-    _recover_lost(cfg, stop_ns, deadline - (_SEND_TIMEOUT_S + 1))
+    _recover_lost(stop_ns, deadline - (_SEND_TIMEOUT_S + 1))
     _send_pending(cfg, rec, deadline)
     _state.drop_stale_everywhere()
     # An older turn left behind may need its quiet minute before a worker can take it.

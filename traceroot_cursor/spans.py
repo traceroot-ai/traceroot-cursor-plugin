@@ -10,6 +10,7 @@ The transcript gives the structure. Timing and tool results come from hook
 events recorded while the turn ran:
   beforeSubmitPrompt  -> turn start
   postToolUse(Failure)-> tool end (= hook time), start = end - duration, output, error
+  afterAgentThought   -> thinking text and duration
   afterAgentResponse  -> final answer time
   subagentStop        -> subagent end, status and summary
   stop                -> turn end

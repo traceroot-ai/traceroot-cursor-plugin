@@ -2,6 +2,7 @@
 
 Layout: STATE_ROOT/<conversation_id>/
   .lock         flock target; every hook of one conversation takes turns
+  .send-lock    flock target; one process at a time sends this conversation's turns
   state.json    which turns were already sent, last sent turn index, cached git info
   events.jsonl  hook events (prompt, tool results, final text) waiting for Stop
   pending/      one <turn key>.json per turn the server has not accepted yet

@@ -78,7 +78,7 @@ class Run:
         """One pass of the worker. A fresh pace by default, so nothing is put off."""
         cfg, until = config.load_config(), time.monotonic() + 60
         pace = pace or emit._Pace()
-        emit._recover_lost(cfg, self.clock[0], until, pace)
+        emit._recover_lost(self.clock[0], until, pace)
         return emit._send_pending(cfg, None, until, pace)
 
     def child_stop(self, sub, prompt, **fields):
@@ -116,6 +116,28 @@ def check_complete(run):
     assert len({s.context.trace_id for s in pieces.values()}) == 1
     parents = {s.parent.span_id for s in pieces.values() if s.parent}
     assert parents <= {span_id for _, span_id in pieces}
+
+
+def test_running_turn_follows_its_folder(run, isolated):
+    """The worker runs outside the folder, so it has to look the settings up."""
+    folder = isolated / "repo"
+    file = folder / ".cursor" / "traceroot.json"
+    file.parent.mkdir(parents=True)
+    file.write_text('{"environment": "repo"}')
+    prompt = {"prompt": "Do a lot.", "workspace_roots": [str(folder)]}
+    run.hook("beforeSubmitPrompt", **prompt)
+    run.write(user("Do a lot."), says("one", read(1)))
+    run.tool(read(1), took_s=61)
+    run.write(says("two", read(2)))
+    run.worker()
+    assert {s.attributes["traceroot.environment"] for s in run.exporter.accepted} == {"repo"}
+
+    sent = len(run.exporter.attempts)
+    file.write_text('{"enabled": false}')
+    run.tool(read(2), took_s=61)
+    run.write(says("three", read(3)))
+    run.worker()
+    assert len(run.exporter.attempts) == sent
 
 
 def test_finished_steps_go_out_while_the_turn_runs(run):
@@ -492,9 +514,9 @@ def test_pieces_add_up_to_the_whole(run, seed, monkeypatch):
     whole = []
     real_collect = send.collect_spans
 
-    def collect(seed, git, build, sent=None):
-        whole[:] = real_collect(seed, git, build)
-        return real_collect(seed, git, build, sent)
+    def collect(seed, git, labels, build, sent=None):
+        whole[:] = real_collect(seed, git, labels, build)
+        return real_collect(seed, git, labels, build, sent)
 
     monkeypatch.setattr(send, "collect_spans", collect)
     run.stop(**rnd.choice([{}, {"input_tokens": 100, "output_tokens": 7}]))
