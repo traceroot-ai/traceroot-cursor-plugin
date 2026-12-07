@@ -71,8 +71,20 @@ def _safe(conversation_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", conversation_id)[:128] or "unknown"
 
 
+def ensure_root() -> Path:
+    """Create STATE_ROOT so only its owner can open it. This covers every file inside."""
+    root = STATE_ROOT
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        if root.stat().st_mode & 0o077:  # a folder made by an earlier version
+            os.chmod(root, 0o700)
+    except OSError:
+        pass  # tracing must not stop over this
+    return root
+
+
 def _dir(conversation_id: str) -> Path:
-    d = STATE_ROOT / _safe(conversation_id)
+    d = ensure_root() / _safe(conversation_id)
     d.mkdir(parents=True, exist_ok=True)
     return d
 

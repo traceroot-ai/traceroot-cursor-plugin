@@ -891,6 +891,20 @@ def test_first_prompt_spawns_uv_warmup_once(popen):
     ]
 
 
+def test_warmup_error_is_logged_and_event_still_recorded(popen, monkeypatch):
+    monkeypatch.setenv("TRACEROOT_PLUGIN_DEBUG", "1")
+
+    def no_sh(*args):
+        raise FileNotFoundError("sh")
+
+    monkeypatch.setattr(emit, "_spawn_hook", no_sh)
+
+    emit.dispatch(prompt("g1"))
+
+    assert state.read_events(CID)
+    assert "warm: could not start uv: FileNotFoundError" in debug_text()
+
+
 def test_warmup_done_marker_waits_for_uv(popen):
     """Only the shell writes the done marker, after uv succeeds; a failed warm-up must retry."""
     emit.dispatch(prompt("g1"))
@@ -1675,3 +1689,42 @@ def test_fallback_turn_keeps_thinking_after_first_tool(exporter, clock):
     emit.dispatch(stop("g1"))
     (llm,) = by_kind(exporter, "LLM")
     assert llm.attributes["cursor.thinking"] == "one\ntwo\nthree"
+
+
+def export_with_host(monkeypatch, host):
+    monkeypatch.setenv("TRACEROOT_PLUGIN_DEBUG", "1")
+    monkeypatch.setenv("TRACEROOT_HOST_URL", host)
+    return emit._export(config.load_config(), ["span"])
+
+
+def debug_text():
+    log = state.STATE_ROOT / "debug.log"
+    return log.read_text() if log.exists() else ""
+
+
+@pytest.mark.parametrize("host", ["http://traceroot.example.com", "HTTP://Traceroot.Example.COM"])
+def test_plain_http_remote_host_warns_and_still_sends(host, exporter, monkeypatch):
+    assert export_with_host(monkeypatch, host) is True
+
+    assert len(exporter.attempts) == 1
+    text = debug_text()
+    assert "not https" in text
+    assert "test-key" not in text
+    assert "example.com" not in text
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "https://app.traceroot.ai",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://[::1]:8000",
+        "http://[bad",
+    ],
+)
+def test_no_cleartext_warning_for_https_local_or_malformed_host(host, exporter, monkeypatch):
+    assert export_with_host(monkeypatch, host) is True
+
+    assert len(exporter.attempts) == 1
+    assert "not https" not in debug_text()

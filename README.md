@@ -24,7 +24,7 @@ Cursor runs `hooks/traceroot_hook.py` on seven hook events:
 | `subagentStop` | Saves the subagent's end time, status and summary |
 | `stop` | Reads the transcript, joins in the saved events, sends the trace or what is left of it |
 
-Cursor's transcript lists the prompt, the model's text and its tool calls. It has no tool results, timestamps, or token counts. The recording hooks fill in results and timing, and `stop` brings the token counts. Saved events live in `~/.cursor/state/traceroot/<conversation_id>/` until the turn is over and stored for sending.
+Cursor's transcript lists the prompt, the model's text and its tool calls. It has no tool results, timestamps, or token counts. The recording hooks fill in results and timing, and `stop` brings the token counts. Saved events live in `~/.cursor/state/traceroot/<conversation_id>/` until the turn is over and stored for sending. Only your user can open that folder. Unsent turns are removed after 7 days, and this cleanup runs only while tracing is on. To remove them sooner, delete `~/.cursor/state/traceroot`.
 
 A turn that runs longer than a minute is sent in pieces, so a long run is not lost if it never finishes. About every 30 seconds, a background worker sends the steps that are done. The root span goes last, when the turn ends, because traceroot reads it as "this trace is done". The plugin writes down which spans traceroot accepted, so each piece goes on where the last one stopped. Big turns are split into requests of about 2 MB. Live sending needs Cursor's transcript and a generation id. Without them, the whole turn is sent at `stop`.
 
@@ -51,7 +51,7 @@ Cursor counts tokens per turn, not per model step. The turn's totals go on its l
    { "api_key": "tr-...", "host_url": "https://app.traceroot.ai" }
    ```
 
-   The file wins over `TRACEROOT_API_KEY` and `TRACEROOT_HOST_URL`, so the key of an app you are building does not pull your Cursor turns into that app's project. `TRACEROOT_HOST_URL` counts only when the key comes from `TRACEROOT_API_KEY`. If you self-host, put `host_url` next to your key.
+   The file wins over `TRACEROOT_API_KEY` and `TRACEROOT_HOST_URL`, so the key of an app you are building does not pull your Cursor turns into that app's project. `TRACEROOT_HOST_URL` counts only when the key comes from `TRACEROOT_API_KEY`. If you self-host, put `host_url` next to your key. Use `https` for a host that is not on your own machine, because the API key and traces are sent to it.
    Cursor started from the Dock does not see shell env vars, so the file is the safer choice.
 3. Copy this repo to `~/.cursor/plugins/local/traceroot-observability`, then run **Developer: Reload Window**.
 

@@ -13,8 +13,8 @@ def debug_log(msg: str) -> None:
     try:
         if not load_config().debug:
             return
-        _state.STATE_ROOT.mkdir(parents=True, exist_ok=True)
-        with open(_state.STATE_ROOT / "debug.log", "a", encoding="utf-8") as fh:
+        root = _state.ensure_root()
+        with open(root / "debug.log", "a", encoding="utf-8") as fh:
             fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
     except Exception:
         pass

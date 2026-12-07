@@ -31,6 +31,7 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import state as _state
 from . import transcript as _t
@@ -168,6 +169,21 @@ def _dest(cfg) -> str:
     return hashlib.sha256(f"{cfg.host_url.rstrip('/')}\n{cfg.api_key}".encode()).hexdigest()[:16]
 
 
+def _warn_if_cleartext(cfg) -> None:
+    """Log once per send when the key and traces would cross the network unencrypted."""
+    try:
+        url = urlsplit(cfg.host_url)
+        remote = url.scheme.lower() == "http" and url.hostname not in (
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        )
+    except ValueError:
+        return
+    if remote:
+        debug_log("send: host_url is not https, so the API key and traces are sent unencrypted")
+
+
 def _export(cfg, spans) -> bool:
     """Post spans; True only if the server accepted them.
 
@@ -179,6 +195,7 @@ def _export(cfg, spans) -> bool:
     # The exporter logs each retry to stderr; failures go to debug.log below instead.
     logging.getLogger("opentelemetry").setLevel(logging.CRITICAL)
     result: list = []
+    _warn_if_cleartext(cfg)
 
     def post():
         exp = _exporter(cfg)
@@ -350,11 +367,14 @@ def _warm_uv() -> None:
         ):
             return
 
-        _state.STATE_ROOT.mkdir(parents=True, exist_ok=True)
+        _state.ensure_root()
         started.touch()
         _spawn_hook('uv run --quiet --script "$1" && touch "$2"', hook, str(done))
-    except Exception:
-        pass  # no uv or no sh: the stop hook installs on its own or falls back to python3
+    except Exception as e:
+        # The shell runs detached, so a missing uv or a failed download does not raise here.
+        # Only errors like a missing sh or an unwritable state folder do. The stop hook
+        # installs on its own or falls back to python3.
+        debug_log(f"warm: could not start uv: {type(e).__name__}: {e}")
 
 
 def _split_events(events: list[dict], gid: str | None, stop_ns: int) -> tuple[list, list]:

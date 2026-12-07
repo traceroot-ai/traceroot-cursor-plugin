@@ -161,3 +161,82 @@ def test_unused_folder_with_pending_file_kept_whole(isolated):
     state.drop_stale_everywhere()
 
     assert (folder / "pending" / "notes.json").exists() and (folder / "state.json").exists()
+
+
+def mode(path):
+    return path.stat().st_mode & 0o777
+
+
+@pytest.fixture
+def open_umask():
+    old = os.umask(0o022)
+    yield
+    os.umask(old)
+
+
+def record_event():
+    from traceroot_cursor import emit
+
+    emit.dispatch(
+        {
+            "hook_event_name": "beforeSubmitPrompt",
+            "conversation_id": "c1",
+            "generation_id": "g1",
+            "prompt": "hi",
+        }
+    )
+
+
+def test_new_state_folder_is_owner_only(isolated, open_umask, monkeypatch):
+    monkeypatch.setattr(state.os, "chmod", lambda *args, **kwargs: None)
+
+    record_event()
+
+    assert mode(state.STATE_ROOT) == 0o700
+    assert state.read_events("c1")
+
+
+def test_old_wide_state_folder_is_tightened_and_files_kept(isolated):
+    d = state.STATE_ROOT / "c1"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text("{}")
+    os.chmod(state.STATE_ROOT, 0o755)
+
+    record_event()
+
+    assert mode(state.STATE_ROOT) == 0o700
+    assert (d / "state.json").exists()
+    assert state.read_events("c1")
+
+
+def test_parent_folders_keep_their_mode(isolated):
+    os.chmod(isolated, 0o755)
+
+    state.ensure_root()
+
+    assert mode(isolated) == 0o755
+
+
+def test_debug_log_first_write_makes_owner_only_folder(isolated, open_umask, monkeypatch):
+    from traceroot_cursor.debug import debug_log
+
+    monkeypatch.setenv("TRACEROOT_PLUGIN_DEBUG", "1")
+
+    debug_log("hello")
+
+    assert mode(state.STATE_ROOT) == 0o700
+    assert "hello" in (state.STATE_ROOT / "debug.log").read_text()
+
+
+def test_event_still_recorded_when_chmod_fails(isolated, monkeypatch):
+    state.STATE_ROOT.mkdir(parents=True)
+    os.chmod(state.STATE_ROOT, 0o755)
+
+    def deny(*args, **kwargs):
+        raise PermissionError("no")
+
+    monkeypatch.setattr(state.os, "chmod", deny)
+
+    record_event()
+
+    assert state.read_events("c1")
