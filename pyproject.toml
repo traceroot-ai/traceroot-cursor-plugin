@@ -1,0 +1,18 @@
+[project]
+name = "traceroot-desktop"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = ["opentelemetry-proto==1.39.1", "protobuf==6.33.6"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["desktop_tracing*"]
+
+[tool.ruff]
+line-length = 105
+
+[tool.mypy]
+ignore_missing_imports = true
