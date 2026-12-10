@@ -85,6 +85,21 @@ def test_policy_change_invalidates_pending(tmp_path):
         assert "private" not in db.execute("select events from turns").fetchone()[0]
 
 
+def test_install_roundtrip(tmp_path):
+    from desktop_tracing.cli import install
+
+    home = tmp_path / "private"
+    hooks = tmp_path / "hooks.json"
+    existing = {"version": 1, "other": {"a": 1}, "hooks": {"stop": [{"command": "unrelated"}]}}
+    hooks.write_text(json.dumps(existing))
+    install(home, hooks)
+    once = json.loads(hooks.read_text())
+    install(home, hooks)
+    assert json.loads(hooks.read_text()) == once
+    install(home, hooks, remove=True)
+    assert json.loads(hooks.read_text()) == existing
+
+
 def test_recover_and_disable(tmp_path):
     import time
 
@@ -107,6 +122,44 @@ def test_recover_and_disable(tmp_path):
         assert db.execute("select count(*) from turns").fetchone()[0] == 0
 
 
+def test_sender_retry_same_bytes(tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from desktop_tracing.cli import send_once
+
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(503 if len(received) == 1 else 200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        config(tmp_path, endpoint=f"http://127.0.0.1:{server.server_port}", loopback_test=True)
+        adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="hello"))
+        adapter.record(tmp_path, event("stop", status="error"))
+        send_once(tmp_path)
+        with adapter.state(tmp_path) as db:
+            assert db.execute("select attempts from batches").fetchone()[0] == 1
+            db.execute("update batches set next_attempt=0")
+        send_once(tmp_path)
+        assert len(received) == 2 and received[0] == received[1]
+        with adapter.state(tmp_path) as db:
+            assert db.execute("select count(*) from batches").fetchone()[0] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join()
+
+
 def test_destination_rotation_and_reenable(tmp_path):
     config(tmp_path)
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="hello"))
@@ -120,6 +173,18 @@ def test_destination_rotation_and_reenable(tmp_path):
     with adapter.state(tmp_path) as db:
         assert db.execute("select count(*) from batches").fetchone()[0] == 0
         assert db.execute("select count(*) from turns").fetchone()[0] == 0
+
+
+def test_malformed_hooks_preserved(tmp_path):
+    import pytest
+
+    from desktop_tracing.cli import install
+
+    hooks = tmp_path / "hooks.json"
+    hooks.write_text("{invalid")
+    with pytest.raises(ValueError):
+        install(tmp_path / "private", hooks)
+    assert hooks.read_text() == "{invalid"
 
 
 def test_content_redaction(tmp_path):
