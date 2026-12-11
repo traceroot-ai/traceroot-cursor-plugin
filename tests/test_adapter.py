@@ -496,13 +496,13 @@ def test_null_batch_identity_is_removed_and_next_batch_can_progress(tmp_path, mo
     from desktop_tracing.cli import send_once
 
     config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="valid"))
+    adapter.record(tmp_path, event("stop", status="completed"))
     with adapter.state(tmp_path) as db:
         db.execute(
             "insert into batches values (?,?,?,?,?,?,?)",
             (None, adapter.read_config(tmp_path)["binding"], None, "bad", time.time(), 0, 0),
         )
-    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="valid"))
-    adapter.record(tmp_path, event("stop", status="completed"))
     sends = []
     monkeypatch.setattr(
         "desktop_tracing.cli.deliver", lambda *args: (sends.append(args[2]) or (200, ""))
@@ -551,3 +551,74 @@ def test_metadata_cannot_persist_dedicated_credential(tmp_path):
     assert next(
         a.value.string_value for a in spans[0].attributes if a.key == "traceroot.trace.session_id"
     ).startswith("redacted-")
+
+
+def test_schema_token_boundaries_indexes_and_triggers_are_validated(tmp_path):
+    import sqlite3
+
+    variants = [
+        ["create view diagnostics as select '' as reason, 0 as count"],
+        ["create table diagnostics (reason textprimarykey, count integer)"],
+        [
+            "create table diagnostics (reason text primary key, count integer)",
+            "create unique index unexpected_count on diagnostics(count)",
+        ],
+        [
+            "create table diagnostics (reason text primary key, count integer)",
+            "create trigger unexpected_trigger before insert on diagnostics begin select raise(abort,'unexpected'); end",
+        ],
+    ]
+    for index, statements in enumerate(variants):
+        home = tmp_path / str(index)
+        config(home)
+        with sqlite3.connect(home / "state.sqlite") as db:
+            for statement in statements:
+                db.execute(statement)
+        adapter.record(home, event("beforeSubmitPrompt", prompt="fresh"))
+        adapter.record(home, event("stop", status="completed"))
+        with adapter.state(home) as db:
+            assert db.execute(
+                "select count from diagnostics where reason='database_reset'"
+            ).fetchone() == (1,)
+            assert db.execute("select count(*) from batches").fetchone() == (1,)
+
+
+def test_null_expired_turn_identity_and_invalid_clock_progress(tmp_path):
+    import time
+    from desktop_tracing.cli import send_once
+
+    config(tmp_path)
+    for malformed_events in [False, True]:
+        adapter.record(tmp_path, event("beforeSubmitPrompt", str(malformed_events), prompt="discard"))
+        with adapter.state(tmp_path) as db:
+            db.execute("update turns set id=null,updated=?", (time.time() - adapter.DAY - 1,))
+            if malformed_events:
+                db.execute("update turns set events='[null]'")
+        assert send_once(tmp_path) is None
+        with adapter.state(tmp_path) as db:
+            assert db.execute("select count(*) from turns").fetchone() == (0,)
+            assert db.execute("select count(*) from batches").fetchone() == (0,)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", "clock", prompt="discard"))
+    with adapter.state(tmp_path) as db:
+        db.execute("update turns set updated=?", (float("inf"),))
+    assert send_once(tmp_path) is None
+
+
+def test_missing_or_invalid_namespace_discards_unbound_state(tmp_path):
+    for index, value in enumerate([None, "invalid-namespace"]):
+        home = tmp_path / str(index)
+        config(home)
+        adapter.record(home, event("beforeSubmitPrompt", prompt="old"))
+        adapter.record(home, event("stop", status="completed"))
+        with adapter.state(home) as db:
+            if value is None:
+                db.execute("delete from metadata where name='namespace'")
+            else:
+                db.execute("update metadata set value=? where name='namespace'", (value,))
+        adapter.record(home, event("beforeSubmitPrompt", "new", prompt="fresh"))
+        with adapter.state(home) as db:
+            assert db.execute("select count(*) from batches").fetchone() == (0,)
+            assert db.execute(
+                "select count from diagnostics where reason='database_reset'"
+            ).fetchone() == (1,)
+            assert db.execute("select count(*) from turns").fetchone() == (1,)

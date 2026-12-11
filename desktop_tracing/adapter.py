@@ -42,6 +42,7 @@ TABLES = {
     "terminal": "id text primary key, expires real",
     "diagnostics": "reason text primary key, count integer",
 }
+SQL_TOKENS = re.compile(r"[a-z_][a-z_0-9]*|[^ \t\r\n\f]")
 
 
 class InvalidStateSchema(ValueError):
@@ -54,13 +55,29 @@ def open_database(path: Path) -> sqlite3.Connection:
     try:
         db.execute("pragma secure_delete=ON")
         for name, columns in TABLES.items():
+            existing = db.execute("select type from sqlite_master where name=?", (name,)).fetchone()
+            if existing and existing[0] != "table":
+                raise InvalidStateSchema("invalid state object")
             db.execute(f"create table if not exists {name} ({columns})")
             actual = db.execute(
                 "select sql from sqlite_master where type='table' and name=?", (name,)
             ).fetchone()[0]
             expected = f"create table {name} ({columns})"
-            if re.sub(r"\s+", "", actual).lower() != re.sub(r"\s+", "", expected).lower():
+            if SQL_TOKENS.findall(actual.lower()) != SQL_TOKENS.findall(expected.lower()):
                 raise InvalidStateSchema("invalid state schema")
+            indexes = list(db.execute(f"pragma index_list({name})"))
+            if len(indexes) != 1 or indexes[0][2] != 1 or indexes[0][3] != "pk" or indexes[0][4] != 0:
+                raise InvalidStateSchema("invalid state indexes")
+        if db.execute("select 1 from sqlite_master where type='trigger' limit 1").fetchone():
+            raise InvalidStateSchema("invalid state triggers")
+        namespace = db.execute("select value from metadata where name='namespace'").fetchone()
+        if namespace is None:
+            if db.execute(
+                "select 1 from turns union all select 1 from batches union all select 1 from terminal limit 1"
+            ).fetchone():
+                raise InvalidStateSchema("missing installation identity")
+        elif not isinstance(namespace[0], str) or re.fullmatch(r"[a-f0-9]{32}", namespace[0]) is None:
+            raise InvalidStateSchema("invalid installation identity")
         db.commit()
         return db
     except Exception:
@@ -427,18 +444,26 @@ def recover(db: sqlite3.Connection, config: dict[str, Any] | None, now: float) -
         "invalid_state",
         db.execute(
             "delete from turns where typeof(events) != 'text' "
-            "or typeof(updated) not in ('real','integer')"
+            "or typeof(updated) not in ('real','integer') or updated < 0 or updated > ?",
+            (now + DAY,),
         ).rowcount,
     )
-    for identity, session, binding, raw in db.execute(
-        "select id,session,binding,events from turns where updated < ?", (now - DAY,)
+    for row_id, identity, session, binding, raw in db.execute(
+        "select rowid,id,session,binding,events from turns where updated < ?", (now - DAY,)
     ).fetchall():
         try:
+            if (
+                not isinstance(identity, str)
+                or re.fullmatch(r"[a-f0-9]{64}", identity) is None
+                or not isinstance(session, str)
+                or not session
+            ):
+                raise ValueError("invalid turn identity")
             events = load_events(raw)
             seal(db, identity, session, binding, events, "interrupted", now)
         except (ValueError, TypeError, KeyError):
             count(db, "invalid_state")
-            db.execute("delete from turns where id=?", (identity,))
+            db.execute("delete from turns where rowid=?", (row_id,))
 
 
 def record(home: Path, payload: dict[str, Any]) -> None:

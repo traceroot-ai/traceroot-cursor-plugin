@@ -60,7 +60,7 @@ batch bytes, bounded retry and stable IDs. A successful HTTP response establishe
 queue acceptance, not trace visibility. Restarting the sender or invoking another
 hook resumes compatible pending work. No exactly-once delivery is promised.
 Each network attempt runs in a supervised process with a five-second deadline,
-including DNS resolution. An invalid SQLite database or unsupported table shape
+including DNS resolution. An invalid SQLite database or unsupported schema
 is discarded under the state lock and rebuilt with a `database_reset` diagnostic;
 unrecoverable observations are lost. Malformed queued payloads are discarded.
 Capture is best effort: if the state lock remains busy for 100 ms, the agent
