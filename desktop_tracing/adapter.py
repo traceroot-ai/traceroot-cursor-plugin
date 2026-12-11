@@ -18,7 +18,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
-POLICY = "3:content-16KiB:structured-key-secret-redaction:24h"
+POLICY = "4:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -55,9 +55,11 @@ def open_database(path: Path) -> sqlite3.Connection:
         db.execute("pragma secure_delete=ON")
         for name, columns in TABLES.items():
             db.execute(f"create table if not exists {name} ({columns})")
-            actual = tuple(row[1] for row in db.execute(f"pragma table_info({name})"))
-            expected = tuple(column.strip().split()[0] for column in columns.split(","))
-            if actual != expected:
+            actual = db.execute(
+                "select sql from sqlite_master where type='table' and name=?", (name,)
+            ).fetchone()[0]
+            expected = f"create table {name} ({columns})"
+            if re.sub(r"\s+", "", actual).lower() != re.sub(r"\s+", "", expected).lower():
                 raise InvalidStateSchema("invalid state schema")
         db.commit()
         return db
@@ -202,6 +204,10 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
     db.execute("delete from terminal where expires < ?", (now,))
 
 
+def redact_text(value: str, key: str) -> str:
+    return SECRET.sub("[redacted]", value.replace(key, "[redacted]")).encode(errors="replace").decode()
+
+
 def clean(value: Any, key: str) -> str:
     def redact(item: Any) -> Any:
         if isinstance(item, dict):
@@ -212,11 +218,7 @@ def clean(value: Any, key: str) -> str:
         if isinstance(item, list):
             return [redact(content) for content in item]
         if isinstance(item, str):
-            return (
-                SECRET.sub("[redacted]", item.replace(key, "[redacted]"))
-                .encode(errors="replace")
-                .decode()
-            )
+            return redact_text(item, key)
         return item
 
     text = json.dumps(redact(value), ensure_ascii=False, allow_nan=False)
@@ -238,7 +240,9 @@ def observation(payload: dict[str, Any], config: dict[str, Any]) -> dict[str, An
     for field in ("tool_use_id", "tool_name", "model", "model_id", "status"):
         value = payload.get(field)
         if isinstance(value, str):
-            result[field] = digest(value) if field == "tool_use_id" else value[:256]
+            result[field] = (
+                digest(value) if field == "tool_use_id" else redact_text(value, config["key"])[:256]
+            )
     duration = payload.get("duration")
     if (
         isinstance(duration, (int, float))
@@ -459,6 +463,8 @@ def record(home: Path, payload: dict[str, Any]) -> None:
             namespace = (os.urandom(16).hex(),)
             db.execute("insert into metadata values ('namespace',?)", namespace)
         identity = digest(json.dumps([namespace[0], session, generation]))
+        if redact_text(session, config["key"]) != session:
+            session = "redacted-" + digest(session)
         if db.execute("select 1 from terminal where id=?", (identity,)).fetchone():
             return
         row = db.execute("select events from turns where id=?", (identity,)).fetchone()

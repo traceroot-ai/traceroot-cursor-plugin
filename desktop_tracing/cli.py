@@ -56,14 +56,16 @@ def send_once(home: Path) -> float | None:
         if config is None:
             return None
         batch = db.execute(
-            "select id,payload,checksum,attempts,next_attempt,created from batches order by next_attempt limit 1"
+            "select rowid,id,payload,checksum,attempts,next_attempt,created from batches order by next_attempt limit 1"
         ).fetchone()
         if batch is None:
             active = db.execute("select min(updated) from turns").fetchone()[0]
             return max(0, active + 86400 - now) if active is not None else None
-        identity, payload, checksum, attempts, due, created = batch
+        row_id, identity, payload, checksum, attempts, due, created = batch
         if (
-            not isinstance(payload, bytes)
+            not isinstance(identity, str)
+            or re.fullmatch(r"[a-f0-9]{64}", identity) is None
+            or not isinstance(payload, bytes)
             or len(payload) > 1024 * 1024
             or hashlib.sha256(payload).hexdigest() != checksum
             or type(attempts) is not int
@@ -73,7 +75,7 @@ def send_once(home: Path) -> float | None:
             or type(created) not in (int, float)
             or not math.isfinite(created)
         ):
-            db.execute("delete from batches where id=?", (identity,))
+            db.execute("delete from batches where rowid=?", (row_id,))
             count(db, "invalid_batch")
             return 0
         if due > now:

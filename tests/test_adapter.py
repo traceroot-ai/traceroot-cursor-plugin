@@ -489,3 +489,65 @@ def test_nonfinite_json_numbers_are_not_persisted(tmp_path):
     for value in [float("nan"), float("inf"), float("-inf")]:
         with pytest.raises(ValueError):
             adapter.clean({"number": value}, "synthetic-key")
+
+
+def test_null_batch_identity_is_removed_and_next_batch_can_progress(tmp_path, monkeypatch):
+    import time
+    from desktop_tracing.cli import send_once
+
+    config(tmp_path)
+    with adapter.state(tmp_path) as db:
+        db.execute(
+            "insert into batches values (?,?,?,?,?,?,?)",
+            (None, adapter.read_config(tmp_path)["binding"], None, "bad", time.time(), 0, 0),
+        )
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="valid"))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    sends = []
+    monkeypatch.setattr(
+        "desktop_tracing.cli.deliver", lambda *args: (sends.append(args[2]) or (200, ""))
+    )
+    send_once(tmp_path)
+    send_once(tmp_path)
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from batches").fetchone() == (0,)
+        assert db.execute("select count from diagnostics where reason='invalid_batch'").fetchone() == (
+            1,
+        )
+    assert len(sends) == 1
+
+
+def test_same_column_schema_without_primary_key_is_rebuilt(tmp_path):
+    import sqlite3
+
+    config(tmp_path)
+    with sqlite3.connect(tmp_path / "state.sqlite") as db:
+        db.execute("create table diagnostics (reason text, count integer)")
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="fresh"))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count from diagnostics where reason='database_reset'").fetchone() == (
+            1,
+        )
+        assert db.execute("select count(*) from batches").fetchone() == (1,)
+
+
+def test_metadata_cannot_persist_dedicated_credential(tmp_path):
+    config(tmp_path)
+    for payload in [
+        event("beforeSubmitPrompt", prompt="safe", model_id="test-only"),
+        event("preToolUse", tool_use_id="tool", tool_name="Bearer credential-shaped", model="test-only"),
+        event("stop", status="completed"),
+    ]:
+        payload["conversation_id"] = "test-only"
+        adapter.record(tmp_path, payload)
+    with adapter.state(tmp_path) as db:
+        raw = db.execute("select payload from batches").fetchone()[0]
+    spans = ExportTraceServiceRequest.FromString(raw).resource_spans[0].scope_spans[0].spans
+    assert len(spans) == 2
+    assert b"test-only" not in raw
+    assert b"credential-shaped" not in raw
+    assert b"[redacted]" in raw
+    assert next(
+        a.value.string_value for a in spans[0].attributes if a.key == "traceroot.trace.session_id"
+    ).startswith("redacted-")
