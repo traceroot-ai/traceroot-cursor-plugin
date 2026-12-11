@@ -42,6 +42,9 @@ Run install again after updating the environment to refresh owned hook entries.
 Uninstall removes owned entries, disables capture and discards queued content.
 A backup of the previous hooks settings is retained alongside the settings.
 Unrelated hook entries are preserved.
+Close other editors of the hooks file during install, update or uninstall.
+Conflict checks are optimistic; external writers do not participate in the
+adapter's locks and can race a final file replacement.
 
 ## Delivery
 
@@ -56,12 +59,18 @@ model child boundaries require live evidence. Delivery is best effort with froze
 batch bytes, bounded retry and stable IDs. A successful HTTP response establishes
 queue acceptance, not trace visibility. Restarting the sender or invoking another
 hook resumes compatible pending work. No exactly-once delivery is promised.
+Each network attempt runs in a supervised process with a five-second deadline,
+including DNS resolution. An invalid SQLite database or unsupported table shape
+is discarded under the state lock and rebuilt with a `database_reset` diagnostic;
+unrecoverable observations are lost. Malformed queued payloads are discarded.
+Capture is best effort: if the state lock remains busy for 100 ms, the agent
+continues and that observation can be lost.
 Terminal and cloud agents are outside this implementation.
 
 ## Development checks
 
 ```sh
-.venv/bin/pip install pytest==8.4.2 ruff==0.14.8 mypy==1.19.0
+uv pip install --python .venv/bin/python pytest==8.4.2 ruff==0.14.8 mypy==1.19.0
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
@@ -72,7 +81,7 @@ Component tests use synthetic events and a loopback HTTP receiver. Live checks o
 the build above used disposable project hooks and a local TraceRoot test project:
 two turns shared a session, tool failures and cancellation were represented,
 metadata-only mode omitted content, and retry/replay preserved the logical trace.
-User hook lifecycle checks use synthetic settings. Model-step boundaries,
+The installer is also covered with synthetic settings. Model-step boundaries,
 generation-level errors, hosted ingest and downstream replay effects remain
 unverified. Closing the desktop window can resume under a new generation without
 a terminal event for the old one; restart alone does not seal that old generation.

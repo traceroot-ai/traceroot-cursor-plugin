@@ -5,20 +5,21 @@ import fcntl
 import getpass
 import hashlib
 import json
+import math
 import os
+import re
 import shlex
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterator
 
 from .adapter import EVENTS, count, read_config, reconcile, record, recover, state
+from .transport import deliver
 
 
 @contextmanager
@@ -31,11 +32,6 @@ def sender_lock(home: Path, blocking: bool = True, filename: str = "sender.lock"
     with os.fdopen(fd, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         yield
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 def send(home: Path) -> None:
@@ -60,13 +56,23 @@ def send_once(home: Path) -> float | None:
         if config is None:
             return None
         batch = db.execute(
-            "select id,payload,checksum,attempts,next_attempt from batches order by next_attempt limit 1"
+            "select id,payload,checksum,attempts,next_attempt,created from batches order by next_attempt limit 1"
         ).fetchone()
         if batch is None:
             active = db.execute("select min(updated) from turns").fetchone()[0]
             return max(0, active + 86400 - now) if active is not None else None
-        identity, payload, checksum, attempts, due = batch
-        if hashlib.sha256(payload).hexdigest() != checksum or len(payload) > 1024 * 1024:
+        identity, payload, checksum, attempts, due, created = batch
+        if (
+            not isinstance(payload, bytes)
+            or len(payload) > 1024 * 1024
+            or hashlib.sha256(payload).hexdigest() != checksum
+            or type(attempts) is not int
+            or not 0 <= attempts < 20
+            or type(due) not in (int, float)
+            or not math.isfinite(due)
+            or type(created) not in (int, float)
+            or not math.isfinite(created)
+        ):
             db.execute("delete from batches where id=?", (identity,))
             count(db, "invalid_batch")
             return 0
@@ -80,24 +86,11 @@ def send_once(home: Path) -> float | None:
         with state(home) as db:
             reconcile(db, current, time.time())
         return 0
-    request = urllib.request.Request(
-        current["endpoint"],
-        data=payload,
-        headers={
-            "Authorization": "Bearer " + current["key"],
-            "Content-Type": "application/x-protobuf",
-        },
-    )
-    retry = False
-    accepted = False
+    code, header = deliver(current["endpoint"], current["key"], payload)
+    accepted = code == 200
+    retry = code == 0 or code == 429 or 500 <= code < 600 or 200 < code < 300
     delay = min(60, 2 ** min(attempts, 6))
-    try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=5) as response:
-            accepted = response.status == 200
-            retry = not accepted
-    except urllib.error.HTTPError as exc:
-        retry = exc.code == 429 or 500 <= exc.code < 600
-        header = exc.headers.get("Retry-After", "")
+    if retry:
         try:
             retry_after = (
                 int(header) if header.isdigit() else parsedate_to_datetime(header).timestamp() - now
@@ -105,8 +98,6 @@ def send_once(home: Path) -> float | None:
             delay = max(delay, min(86400, retry_after))
         except (ValueError, TypeError, OverflowError):
             pass
-    except OSError:
-        retry = True
     with state(home) as db:
         reconcile(db, read_config(home), time.time())
         if retry:
@@ -127,7 +118,10 @@ def launch(home: Path) -> None:
     )
 
 
-def atomic_json(path: Path, data: dict) -> None:
+UNCHANGED = object()
+
+
+def atomic_json(path: Path, data: dict, expected: object = UNCHANGED) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent)
     try:
@@ -135,9 +129,27 @@ def atomic_json(path: Path, data: dict) -> None:
             json.dump(data, stream, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
+        if expected is not UNCHANGED:
+            current = path.read_bytes() if path.exists() else None
+            if current != expected:
+                raise ValueError("Hooks changed during update; try again")
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def owned_hook(entry: Any, home: Path) -> bool:
+    if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
+        return False
+    try:
+        args = shlex.split(entry["command"])
+    except ValueError:
+        return False
+    return (
+        len(args) == 6
+        and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?w?", Path(args[0]).name) is not None
+        and args[1:] == ["-m", "desktop_tracing.cli", "--home", str(home), "hook"]
+    )
 
 
 def install(home: Path, hooks_file: Path, remove: bool = False) -> None:
@@ -153,11 +165,7 @@ def install(home: Path, hooks_file: Path, remove: bool = False) -> None:
         command = shlex.quote(sys.executable) + " " + marker
         for name in EVENTS:
             entries = hooks.get(name, [])
-            retained = [
-                e
-                for e in entries
-                if not (isinstance(e, dict) and str(e.get("command", "")).endswith(marker))
-            ]
+            retained = [entry for entry in entries if not owned_hook(entry, home)]
             if not remove:
                 retained.append({"command": command, "timeout": 2})
             if retained:
@@ -169,7 +177,7 @@ def install(home: Path, hooks_file: Path, remove: bool = False) -> None:
         if existing is not None:
             backup = hooks_file.with_name(hooks_file.name + ".traceroot-backup")
             atomic_json(backup, json.loads(existing))
-        atomic_json(hooks_file, settings)
+        atomic_json(hooks_file, settings, expected=existing)
         if remove:
             (home / "config.json").unlink(missing_ok=True)
             with state(home) as db:

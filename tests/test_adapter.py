@@ -132,8 +132,13 @@ def test_sender_retry_same_bytes(tmp_path):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            from email.utils import formatdate
+            import time
+
             received.append(self.rfile.read(int(self.headers["Content-Length"])))
             self.send_response(503 if len(received) == 1 else 200)
+            if len(received) == 1:
+                self.send_header("Retry-After", formatdate(time.time() + 120, usegmt=True))
             self.end_headers()
 
         def log_message(self, *args):
@@ -149,6 +154,9 @@ def test_sender_retry_same_bytes(tmp_path):
         send_once(tmp_path)
         with adapter.state(tmp_path) as db:
             assert db.execute("select attempts from batches").fetchone()[0] == 1
+            import time
+
+            assert db.execute("select next_attempt from batches").fetchone()[0] > time.time() + 100
             db.execute("update batches set next_attempt=0")
         send_once(tmp_path)
         assert len(received) == 2 and received[0] == received[1]
@@ -279,10 +287,7 @@ def test_unreadable_hook_payload_uses_nonblocking_failure_exit(tmp_path):
 
 
 def test_sender_honors_retry_after_date(tmp_path, monkeypatch):
-    import io
     import time
-    import urllib.error
-    from email.message import Message
     from email.utils import formatdate
 
     from desktop_tracing.cli import send_once
@@ -291,15 +296,196 @@ def test_sender_honors_retry_after_date(tmp_path, monkeypatch):
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="retry"))
     adapter.record(tmp_path, event("stop", status="completed"))
     due = int(time.time()) + 120
-    headers = Message()
-    headers["Retry-After"] = formatdate(due, usegmt=True)
-
-    def unavailable(*args, **kwargs):
-        raise urllib.error.HTTPError("https://example.invalid", 429, "retry", headers, io.BytesIO())
-
-    monkeypatch.setattr("urllib.request.OpenerDirector.open", unavailable)
+    monkeypatch.setattr("desktop_tracing.cli.deliver", lambda *args: (429, formatdate(due, usegmt=True)))
     send_once(tmp_path)
     with adapter.state(tmp_path) as db:
         attempts, scheduled = db.execute("select attempts,next_attempt from batches").fetchone()
     assert attempts == 1
     assert scheduled >= due
+
+
+def test_corrupt_database_and_schema_recover_without_exporting_old_state(tmp_path):
+    import sqlite3
+
+    for name in ["not-database", "wrong-schema"]:
+        home = tmp_path / name
+        config(home)
+        if name == "not-database":
+            (home / "state.sqlite").write_bytes(b"not a sqlite database")
+        else:
+            with sqlite3.connect(home / "state.sqlite") as db:
+                db.execute("create table turns (id text primary key)")
+        adapter.record(home, event("beforeSubmitPrompt", prompt="fresh"))
+        adapter.record(home, event("stop", status="completed"))
+        with adapter.state(home) as db:
+            assert db.execute(
+                "select count from diagnostics where reason='database_reset'"
+            ).fetchone() == (1,)
+            assert db.execute("select count(*) from turns").fetchone() == (0,)
+            assert db.execute("select count(*) from batches").fetchone() == (1,)
+        assert not list(home.glob("*.corrupt*"))
+
+
+def test_state_lock_contention_does_not_reset_valid_database(tmp_path):
+    import fcntl
+    import pytest
+
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="retain"))
+    with (tmp_path / "state.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(BlockingIOError):
+            adapter.record(tmp_path, event("stop", status="completed"))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from batches").fetchone() == (1,)
+        assert db.execute(
+            "select count(*) from diagnostics where reason='database_reset'"
+        ).fetchone() == (0,)
+
+
+def test_secret_object_keys_are_redacted_before_persistence(tmp_path):
+    config(tmp_path)
+    adapter.record(
+        tmp_path,
+        event(
+            "beforeSubmitPrompt",
+            prompt={"test-only": "a", "sk-1234567890": "b", "Bearer fake-CREDENTIAL": "c"},
+        ),
+    )
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        raw = db.execute("select payload from batches").fetchone()[0]
+    for secret in [b"test-only", b"sk-1234567890", b"fake-CREDENTIAL"]:
+        assert secret not in raw
+    assert b"[redacted]" in raw
+
+
+def test_long_tool_ids_keep_distinct_children(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="tools"))
+    for index in range(3):
+        tool = "x" * 256 + str(index)
+        adapter.record(
+            tmp_path, event("preToolUse", tool_use_id=tool, tool_name="Shell", tool_input=str(index))
+        )
+        adapter.record(
+            tmp_path, event("postToolUse", tool_use_id=tool, tool_name="Shell", tool_output=str(index))
+        )
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        raw = db.execute("select payload from batches").fetchone()[0]
+    spans = ExportTraceServiceRequest.FromString(raw).resource_spans[0].scope_spans[0].spans
+    assert len(spans) == 4
+    assert len({s.span_id for s in spans}) == 4
+    assert {
+        json.loads(next(a.value.string_value for a in s.attributes if a.key == "traceroot.span.output"))
+        for s in spans[1:]
+    } == {"0", "1", "2"}
+
+
+def test_invalid_persisted_rows_are_discarded_without_send(tmp_path, monkeypatch):
+    import time
+    from desktop_tracing.cli import send_once
+
+    def no_send(*args, **kwargs):
+        raise AssertionError("invalid state must never reach the network")
+
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", no_send)
+    config(tmp_path)
+    for change in ["payload=null", "payload='text'", "next_attempt=null", "binding=null"]:
+        adapter.record(tmp_path, event("beforeSubmitPrompt", change, prompt="synthetic"))
+        adapter.record(tmp_path, event("stop", change, status="completed"))
+        with adapter.state(tmp_path) as db:
+            db.execute("update batches set " + change)
+        send_once(tmp_path)
+        with adapter.state(tmp_path) as db:
+            assert db.execute("select count(*) from batches").fetchone() == (0,)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", "open", prompt="synthetic"))
+    with adapter.state(tmp_path) as db:
+        db.execute(
+            "update turns set events=?", (json.dumps([{"event": "beforeSubmitPrompt", "time": 2**70}]),)
+        )
+        db.execute("update turns set updated=?", (time.time() - adapter.DAY - 1,))
+    send_once(tmp_path)
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from batches").fetchone() == (0,)
+        assert db.execute("select count(*) from turns").fetchone() == (0,)
+
+
+def test_installer_preserves_similar_unrelated_commands(tmp_path):
+    import shlex
+    from desktop_tracing.cli import install
+
+    home = tmp_path / "private"
+    marker = f"-m desktop_tracing.cli --home {shlex.quote(str(home))} hook"
+    hooks = tmp_path / "hooks.json"
+    sentinels = [
+        {"command": "echo " + marker},
+        {"command": "notpython " + marker},
+        {"command": "python -c 'print(1)' " + marker},
+    ]
+    original = {"version": 1, "hooks": {"stop": sentinels}}
+    hooks.write_text(json.dumps(original))
+    install(home, hooks)
+    install(home, hooks)
+    assert json.loads(hooks.read_text())["hooks"]["stop"][:3] == sentinels
+    install(home, hooks, remove=True)
+    assert json.loads(hooks.read_text()) == original
+
+
+def test_installer_detects_edits_during_backup(tmp_path, monkeypatch):
+    import pytest
+    from desktop_tracing import cli
+
+    home = tmp_path / "private"
+    hooks = tmp_path / "hooks.json"
+    hooks.write_text(json.dumps({"version": 1, "hooks": {}}))
+    external = json.dumps({"version": 1, "hooks": {"stop": [{"command": "external"}]}})
+    original_atomic = cli.atomic_json
+
+    def edit_during_backup(path, data, **kwargs):
+        original_atomic(path, data, **kwargs)
+        if path.name.endswith(".traceroot-backup"):
+            hooks.write_text(external)
+
+    monkeypatch.setattr(cli, "atomic_json", edit_during_backup)
+    with pytest.raises(ValueError, match="Hooks changed"):
+        cli.install(home, hooks)
+    assert hooks.read_text() == external
+
+
+def test_delivery_deadline_terminates_and_reaps_owned_child(monkeypatch):
+    import subprocess
+    import sys
+    import time
+    from desktop_tracing import transport
+
+    original_popen = subprocess.Popen
+    children = []
+
+    def stalled_request(*args, **kwargs):
+        child = original_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", stalled_request)
+    monkeypatch.setattr(transport, "REQUEST_TIMEOUT", 0.1)
+    started = time.monotonic()
+    assert transport.deliver("https://example.invalid", "synthetic-key", b"synthetic") == (0, "")
+    assert time.monotonic() - started < 1
+    assert children[0].poll() is not None
+
+
+def test_invalid_header_credentials_fail_closed(tmp_path):
+    for key in ["has a space", "newline\n", "non-ascii-€", "x" * 8193]:
+        config(tmp_path, key=key)
+        assert adapter.read_config(tmp_path) is None
+
+
+def test_nonfinite_json_numbers_are_not_persisted(tmp_path):
+    import pytest
+
+    for value in [float("nan"), float("inf"), float("-inf")]:
+        with pytest.raises(ValueError):
+            adapter.clean({"number": value}, "synthetic-key")

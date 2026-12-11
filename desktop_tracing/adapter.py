@@ -1,7 +1,9 @@
 """Local desktop turn capture and durable delivery."""
 
+import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -16,7 +18,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
-POLICY = "2:content-16KiB:structured-secret-redaction:24h"
+POLICY = "3:content-16KiB:structured-key-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -32,6 +34,55 @@ SECRET = re.compile(
     r"(?:api[_-]?key|password|token)[\"']?\s*[:=]\s*[\"']?[^\s\"',;}]+)"
 )
 SECRET_FIELD = re.compile(r"(?i)^(?:api[_-]?key|password|token|authorization|secret)$")
+TABLES = {
+    "metadata": "name text primary key, value text",
+    "turns": "id text primary key, session text, binding text, events text, updated real",
+    "batches": "id text primary key, binding text, payload blob, checksum text, created real, "
+    "attempts integer, next_attempt real",
+    "terminal": "id text primary key, expires real",
+    "diagnostics": "reason text primary key, count integer",
+}
+
+
+class InvalidStateSchema(ValueError):
+    """The persisted tables do not have the supported shape."""
+
+
+def open_database(path: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(path, timeout=0.1)
+    path.chmod(0o600)
+    try:
+        db.execute("pragma secure_delete=ON")
+        for name, columns in TABLES.items():
+            db.execute(f"create table if not exists {name} ({columns})")
+            actual = tuple(row[1] for row in db.execute(f"pragma table_info({name})"))
+            expected = tuple(column.strip().split()[0] for column in columns.split(","))
+            if actual != expected:
+                raise InvalidStateSchema("invalid state schema")
+        db.commit()
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+def corrupt_database(error: Exception) -> bool:
+    code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+    return isinstance(error, InvalidStateSchema) or code in (
+        sqlite3.SQLITE_CORRUPT,
+        sqlite3.SQLITE_NOTADB,
+    )
+
+
+def reset_database(path: Path) -> sqlite3.Connection:
+    # The state lock protects every adapter connection during replacement.
+    # Invalid payloads are discarded rather than retained in another copy.
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+    db = open_database(path)
+    db.execute("insert into diagnostics values ('database_reset',1)")
+    db.commit()
+    return db
 
 
 def digest(value: str) -> str:
@@ -51,6 +102,8 @@ def read_config(home: Path) -> dict[str, Any] | None:
         if (
             not isinstance(key, str)
             or not key
+            or len(key) > 8192
+            or any(not "!" <= character <= "~" for character in key)
             or url.username
             or url.password
             or url.query
@@ -89,26 +142,36 @@ def state(home: Path) -> Iterator[sqlite3.Connection]:
         raise ValueError("invalid state directory")
     home.chmod(0o700)
     db_path = home / "state.sqlite"
-    if db_path.is_symlink():
+    if any(Path(str(db_path) + suffix).is_symlink() for suffix in ("", "-journal", "-wal", "-shm")):
         raise ValueError("invalid state path")
-    db = sqlite3.connect(db_path, timeout=0.1)
-    db_path.chmod(0o600)
-    try:
-        db.execute("pragma secure_delete=ON")
-        db.executescript("""
-        create table if not exists metadata (name text primary key, value text);
-        create table if not exists turns (id text primary key, session text, binding text,
-          events text, updated real);
-        create table if not exists batches (id text primary key, binding text, payload blob,
-          checksum text, created real, attempts integer, next_attempt real);
-        create table if not exists terminal (id text primary key, expires real);
-        create table if not exists diagnostics (reason text primary key, count integer);
-        """)
-        db.execute("begin immediate")
-        yield db
-        db.commit()
-    finally:
-        db.close()
+    fd = os.open(home / "state.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as lock:
+        deadline = time.monotonic() + 0.1
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.001)
+        try:
+            db = open_database(db_path)
+        except (sqlite3.DatabaseError, InvalidStateSchema) as error:
+            if not corrupt_database(error):
+                raise
+            db = reset_database(db_path)
+        try:
+            db.execute("begin immediate")
+            yield db
+            db.commit()
+        except sqlite3.DatabaseError as error:
+            db.close()
+            if corrupt_database(error):
+                reset_database(db_path).close()
+            raise
+        finally:
+            db.close()
 
 
 def count(db: sqlite3.Connection, reason: str, amount: int = 1) -> None:
@@ -122,13 +185,14 @@ def count(db: sqlite3.Connection, reason: str, amount: int = 1) -> None:
 def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float) -> None:
     binding = config["binding"] if config else ""
     db.execute(
-        "insert or ignore into terminal select id,? from turns where binding != ?", (now + DAY, binding)
+        "insert or ignore into terminal select id,? from turns where binding is not ?",
+        (now + DAY, binding),
     )
     for table in ("turns", "batches"):
         count(
             db,
             "policy_invalidated",
-            db.execute(f"delete from {table} where binding != ?", (binding,)).rowcount,
+            db.execute(f"delete from {table} where binding is not ?", (binding,)).rowcount,
         )
     count(
         db,
@@ -142,7 +206,7 @@ def clean(value: Any, key: str) -> str:
     def redact(item: Any) -> Any:
         if isinstance(item, dict):
             return {
-                name: "[redacted]" if SECRET_FIELD.fullmatch(name) else redact(content)
+                redact(name): "[redacted]" if SECRET_FIELD.fullmatch(name) else redact(content)
                 for name, content in item.items()
             }
         if isinstance(item, list):
@@ -155,7 +219,7 @@ def clean(value: Any, key: str) -> str:
             )
         return item
 
-    text = json.dumps(redact(value), ensure_ascii=False)
+    text = json.dumps(redact(value), ensure_ascii=False, allow_nan=False)
     if len(text.encode()) <= 16384:
         return text
     # Bound the encoded JSON, including its escaping and truncation marker.
@@ -174,7 +238,7 @@ def observation(payload: dict[str, Any], config: dict[str, Any]) -> dict[str, An
     for field in ("tool_use_id", "tool_name", "model", "model_id", "status"):
         value = payload.get(field)
         if isinstance(value, str):
-            result[field] = value[:256]
+            result[field] = digest(value) if field == "tool_use_id" else value[:256]
     duration = payload.get("duration")
     if (
         isinstance(duration, (int, float))
@@ -318,15 +382,55 @@ def seal(
     db.execute("delete from turns where id=?", (identity,))
 
 
+def load_events(raw: str) -> list[dict[str, Any]]:
+    events = json.loads(raw)
+    if not isinstance(events, list) or not events:
+        raise ValueError("invalid events")
+    for event in events:
+        if (
+            not isinstance(event, dict)
+            or event.get("event") not in EVENTS
+            or type(event.get("time")) is not int
+            or not 0 < event["time"] < 2**64
+        ):
+            raise ValueError("invalid event")
+        for field, value in event.items():
+            if field in ("event", "time"):
+                continue
+            if field == "duration":
+                if (
+                    type(value) not in (int, float)
+                    or not math.isfinite(value)
+                    or not 0 <= value <= DAY * 1000
+                ):
+                    raise ValueError("invalid duration")
+            elif field not in (
+                *CONTENT_FIELDS,
+                "tool_use_id",
+                "tool_name",
+                "model",
+                "model_id",
+                "status",
+            ) or not isinstance(value, str):
+                raise ValueError("invalid event field")
+    return events
+
+
 def recover(db: sqlite3.Connection, config: dict[str, Any] | None, now: float) -> None:
     reconcile(db, config, now)
+    count(
+        db,
+        "invalid_state",
+        db.execute(
+            "delete from turns where typeof(events) != 'text' "
+            "or typeof(updated) not in ('real','integer')"
+        ).rowcount,
+    )
     for identity, session, binding, raw in db.execute(
         "select id,session,binding,events from turns where updated < ?", (now - DAY,)
     ).fetchall():
         try:
-            events = json.loads(raw)
-            if not isinstance(events, list) or not events:
-                raise ValueError("invalid events")
+            events = load_events(raw)
             seal(db, identity, session, binding, events, "interrupted", now)
         except (ValueError, TypeError, KeyError):
             count(db, "invalid_state")
@@ -360,7 +464,13 @@ def record(home: Path, payload: dict[str, Any]) -> None:
         row = db.execute("select events from turns where id=?", (identity,)).fetchone()
         if row is None and payload["hook_event_name"] != "beforeSubmitPrompt":
             return
-        events = json.loads(row[0]) if row else []
+        try:
+            events = load_events(row[0]) if row else []
+        except (ValueError, TypeError):
+            count(db, "invalid_state")
+            db.execute("delete from turns where id=?", (identity,))
+            db.execute("insert or ignore into terminal values (?,?)", (identity, now + DAY))
+            return
         events.append(observation(payload, config))
         raw = json.dumps(events, ensure_ascii=False)
         total = db.execute(
