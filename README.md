@@ -1,17 +1,17 @@
 # traceroot-cursor-plugin
 
-Local desktop agent tracing for TraceRoot. This implementation is awaiting live
-desktop validation. The hook contract is based on the documented version 1 JSON
-events. No specific desktop build or operating system has been validated live.
+Opt-in local desktop agent tracing for TraceRoot using version 1 JSON hooks.
+Validated with synthetic prompts in the Agents Window on Cursor 3.32.10
+(`0d3b96e46ce65af82ed74bc6f14883b33e1a0590`), macOS 27.0 (26A428), arm64,
+and Python 3.11.14. The IDE entry point and other builds remain unverified.
 
 ## Local setup
 
-Use an isolated Python 3.11 environment (the proposed desktop validation runtime
-is 3.11.14). From the checkout:
+Use uv to create the isolated Python environment from the runtime lockfile.
+From the checkout:
 
 ```sh
-python3.11 -m venv .venv
-.venv/bin/python -m pip install .
+uv sync --locked --python 3.11.14
 .venv/bin/python -m desktop_tracing.cli install
 ```
 
@@ -47,7 +47,10 @@ Unrelated hook entries are preserved.
 
 One observed terminal generation becomes one root span; successful or failed
 tools with correlatable IDs and durations become children. Aborted and failed
-generations retain available partial observations. Inactivity for 24 hours can
+generations retain available partial observations. A tool without an observed
+completion is marked unfinished, with its end inferred from the last turn
+observation. Timing uses hook arrival clocks and includes dispatch overhead.
+Inactivity for 24 hours can
 seal an inferred interruption. Model metadata is retained on the root; separate
 model child boundaries require live evidence. Delivery is best effort with frozen
 batch bytes, bounded retry and stable IDs. A successful HTTP response establishes
@@ -65,5 +68,11 @@ Terminal and cloud agents are outside this implementation.
 .venv/bin/mypy desktop_tracing
 ```
 
-Tests use synthetic events and a loopback HTTP test receiver. Live desktop and
-TraceRoot acceptance remain pending.
+Component tests use synthetic events and a loopback HTTP receiver. Live checks on
+the build above used disposable project hooks and a local TraceRoot test project:
+two turns shared a session, tool failures and cancellation were represented,
+metadata-only mode omitted content, and retry/replay preserved the logical trace.
+User hook lifecycle checks use synthetic settings. Model-step boundaries,
+generation-level errors, hosted ingest and downstream replay effects remain
+unverified. Closing the desktop window can resume under a new generation without
+a terminal event for the old one; restart alone does not seal that old generation.
