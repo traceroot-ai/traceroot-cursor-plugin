@@ -16,7 +16,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
-POLICY = "1:content-16KiB:known-secret-redaction:24h"
+POLICY = "2:content-16KiB:structured-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -28,8 +28,10 @@ EVENTS = {
     "stop",
 }
 SECRET = re.compile(
-    r"(?i)(bearer\s+\S+|(?:sk|tr)-[a-z0-9_-]{8,}|(?:api[_-]?key|password|token)\s*[:=]\s*[^\s,;]+)"
+    r"(?i)(bearer\s+[^\s\"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"
+    r"(?:api[_-]?key|password|token)[\"']?\s*[:=]\s*[\"']?[^\s\"',;}]+)"
 )
+SECRET_FIELD = re.compile(r"(?i)^(?:api[_-]?key|password|token|authorization|secret)$")
 
 
 def digest(value: str) -> str:
@@ -137,14 +139,34 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
 
 
 def clean(value: Any, key: str) -> str:
-    text = json.dumps(value, ensure_ascii=False)
-    text = SECRET.sub("[redacted]", text.replace(key, "[redacted]"))
-    data = text.encode()
-    if len(data) > 16384:
-        return json.dumps(data[:8000].decode(errors="ignore") + " [truncated]", ensure_ascii=False)[
-            :16384
-        ]
-    return text
+    def redact(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {
+                name: "[redacted]" if SECRET_FIELD.fullmatch(name) else redact(content)
+                for name, content in item.items()
+            }
+        if isinstance(item, list):
+            return [redact(content) for content in item]
+        if isinstance(item, str):
+            return (
+                SECRET.sub("[redacted]", item.replace(key, "[redacted]"))
+                .encode(errors="replace")
+                .decode()
+            )
+        return item
+
+    text = json.dumps(redact(value), ensure_ascii=False)
+    if len(text.encode()) <= 16384:
+        return text
+    # Bound the encoded JSON, including its escaping and truncation marker.
+    low, high = 0, min(len(text), 16384)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(json.dumps(text[:middle] + " [truncated]", ensure_ascii=False).encode()) <= 16384:
+            low = middle
+        else:
+            high = middle - 1
+    return json.dumps(text[:low] + " [truncated]", ensure_ascii=False)
 
 
 def observation(payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
@@ -254,6 +276,23 @@ def make_batch(turn_id: str, session: str, events: list[dict[str, Any]], outcome
             if event["event"] == "postToolUseFailure":
                 child.status.code = 2
             finished.add(tool)
+    for tool, begin in starts.items():
+        if tool not in finished:
+            values = {
+                "traceroot.desktop.outcome": "unfinished",
+                "traceroot.desktop.end_inferred": "true",
+            }
+            if "tool_input" in begin:
+                values["traceroot.span.input"] = begin["tool_input"]
+            span(
+                begin.get("tool_name", "Tool"),
+                "TOOL",
+                "tool:" + tool,
+                begin["time"],
+                end,
+                values,
+                root.span_id,
+            )
     return req.SerializeToString()
 
 

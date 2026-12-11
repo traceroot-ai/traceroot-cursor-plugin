@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -97,8 +98,13 @@ def send_once(home: Path) -> float | None:
     except urllib.error.HTTPError as exc:
         retry = exc.code == 429 or 500 <= exc.code < 600
         header = exc.headers.get("Retry-After", "")
-        if header.isdigit():
-            delay = max(delay, int(header))
+        try:
+            retry_after = (
+                int(header) if header.isdigit() else parsedate_to_datetime(header).timestamp() - now
+            )
+            delay = max(delay, min(86400, retry_after))
+        except (ValueError, TypeError, OverflowError):
+            pass
     except OSError:
         retry = True
     with state(home) as db:
@@ -196,7 +202,10 @@ def main() -> None:
             if read_config(home):
                 launch(home)
         except Exception:
-            pass
+            # With no known event, an empty successful response can block a
+            # permission hook. A non-2 failure exit lets the host continue.
+            if not reply:
+                raise SystemExit(1)
         print(json.dumps(reply))
     elif args.action == "status":
         with state(home) as db:

@@ -212,3 +212,94 @@ def test_truncation_is_valid_and_bounded():
     result = adapter.clean("\\" * 20000, "test-only")
     assert len(result.encode()) <= 16384
     assert json.loads(result).endswith("[truncated]")
+
+
+def test_structured_secret_values_and_valid_json():
+    value = {
+        "nested": [{"password": "synthetic-password", "api_key": "synthetic-api-value"}],
+        "authorization": "synthetic-authorization",
+        "message": 'password=synthetic-assignment and {"token":"synthetic-token"}',
+        "safe": "hello",
+    }
+    raw = adapter.clean(value, "dedicated-project-key")
+    decoded = json.loads(raw)
+    assert decoded["nested"][0] == {"password": "[redacted]", "api_key": "[redacted]"}
+    assert decoded["authorization"] == "[redacted]"
+    assert decoded["safe"] == "hello"
+    assert "synthetic-" not in raw
+    assert (
+        json.loads(adapter.clean("password=synthetic-password", "dedicated-project-key")) == "[redacted]"
+    )
+    for text in ["€" * 20000, "\\" * 20000, "\x00" * 20000, "\ud800" * 20000]:
+        bounded = adapter.clean(text, "dedicated-project-key")
+        assert len(bounded.encode()) <= 16384
+        assert json.loads(bounded).endswith("[truncated]")
+
+
+def test_unfinished_tool_survives_terminal_turn(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="wait"))
+    adapter.record(
+        tmp_path, event("preToolUse", tool_use_id="unfinished", tool_name="Shell", tool_input="sleep 30")
+    )
+    adapter.record(tmp_path, event("stop", status="aborted"))
+    with adapter.state(tmp_path) as db:
+        raw = db.execute("select payload from batches").fetchone()[0]
+    spans = ExportTraceServiceRequest.FromString(raw).resource_spans[0].scope_spans[0].spans
+    assert len(spans) == 2
+    child = spans[1]
+    attrs = {a.key: a.value.string_value for a in child.attributes}
+    assert child.parent_span_id == spans[0].span_id
+    assert attrs["traceroot.desktop.outcome"] == "unfinished"
+    assert attrs["traceroot.desktop.end_inferred"] == "true"
+    assert "traceroot.span.output" not in attrs
+    assert child.end_time_unix_nano == spans[0].end_time_unix_nano
+
+
+def test_unreadable_hook_payload_uses_nonblocking_failure_exit(tmp_path):
+    import subprocess
+    import sys
+
+    command = [sys.executable, "-m", "desktop_tracing.cli", "--home", str(tmp_path), "hook"]
+    for payload in [
+        "{invalid",
+        "[]",
+        json.dumps(event("preToolUse", tool_input="x" * (2 * 1024 * 1024))),
+    ]:
+        result = subprocess.run(command, input=payload, text=True, capture_output=True, check=False)
+        assert result.returncode == 1
+        assert not result.stderr
+    # A known permission event must still allow the tool when local state fails.
+    (tmp_path / "state.sqlite").write_bytes(b"not a database")
+    result = subprocess.run(
+        command, input=json.dumps(event("preToolUse")), text=True, capture_output=True, check=False
+    )
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"permission": "allow"}
+
+
+def test_sender_honors_retry_after_date(tmp_path, monkeypatch):
+    import io
+    import time
+    import urllib.error
+    from email.message import Message
+    from email.utils import formatdate
+
+    from desktop_tracing.cli import send_once
+
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="retry"))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    due = int(time.time()) + 120
+    headers = Message()
+    headers["Retry-After"] = formatdate(due, usegmt=True)
+
+    def unavailable(*args, **kwargs):
+        raise urllib.error.HTTPError("https://example.invalid", 429, "retry", headers, io.BytesIO())
+
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", unavailable)
+    send_once(tmp_path)
+    with adapter.state(tmp_path) as db:
+        attempts, scheduled = db.execute("select attempts,next_attempt from batches").fetchone()
+    assert attempts == 1
+    assert scheduled >= due
