@@ -622,3 +622,39 @@ def test_missing_or_invalid_namespace_discards_unbound_state(tmp_path):
                 "select count from diagnostics where reason='database_reset'"
             ).fetchone() == (1,)
             assert db.execute("select count(*) from turns").fetchone() == (1,)
+
+
+def test_case_insensitive_state_objects_preserve_or_reject_correctly(tmp_path):
+    import sqlite3
+    from desktop_tracing.cli import send_once
+
+    for name, definition in [
+        ("valid", "create table DIAGNOSTICS (REASON TEXT PRIMARY KEY, COUNT INTEGER)"),
+        ("wrong-type", "create table DIAGNOSTICS (reason textprimarykey, count integer)"),
+        ("view", "create view DIAGNOSTICS as select '' as reason, 0 as count"),
+    ]:
+        home = tmp_path / name
+        config(home)
+        adapter.record(home, event("beforeSubmitPrompt", prompt="preserve"))
+        adapter.record(home, event("stop", status="completed"))
+        with adapter.state(home) as db:
+            before = db.execute("select payload from batches").fetchone()[0]
+            namespace = db.execute("select value from metadata where name='namespace'").fetchone()[0]
+        with sqlite3.connect(home / "state.sqlite") as db:
+            db.execute("drop table diagnostics")
+            db.execute(definition)
+        if name == "valid":
+            with adapter.state(home) as db:
+                assert db.execute("select payload from batches").fetchone()[0] == before
+                assert (
+                    db.execute("select value from metadata where name='namespace'").fetchone()[0]
+                    == namespace
+                )
+                assert db.execute("select count(*) from diagnostics").fetchone() == (0,)
+        else:
+            assert send_once(home) is None
+            with adapter.state(home) as db:
+                assert db.execute("select count(*) from batches").fetchone() == (0,)
+                assert db.execute(
+                    "select count from diagnostics where reason='database_reset'"
+                ).fetchone() == (1,)

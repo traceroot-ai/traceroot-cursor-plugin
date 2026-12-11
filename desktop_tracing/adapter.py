@@ -55,13 +55,18 @@ def open_database(path: Path) -> sqlite3.Connection:
     try:
         db.execute("pragma secure_delete=ON")
         for name, columns in TABLES.items():
-            existing = db.execute("select type from sqlite_master where name=?", (name,)).fetchone()
+            existing = db.execute(
+                "select type from sqlite_master where name=? collate nocase", (name,)
+            ).fetchone()
             if existing and existing[0] != "table":
                 raise InvalidStateSchema("invalid state object")
             db.execute(f"create table if not exists {name} ({columns})")
-            actual = db.execute(
-                "select sql from sqlite_master where type='table' and name=?", (name,)
-            ).fetchone()[0]
+            definition = db.execute(
+                "select sql from sqlite_master where type='table' and name=? collate nocase", (name,)
+            ).fetchone()
+            if not definition or not isinstance(definition[0], str):
+                raise InvalidStateSchema("missing state definition")
+            actual = definition[0]
             expected = f"create table {name} ({columns})"
             if SQL_TOKENS.findall(actual.lower()) != SQL_TOKENS.findall(expected.lower()):
                 raise InvalidStateSchema("invalid state schema")
