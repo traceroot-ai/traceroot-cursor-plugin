@@ -3,7 +3,10 @@
 Opt-in local desktop agent tracing for TraceRoot using version 1 JSON hooks.
 Validated with synthetic prompts in the Agents Window on Cursor 3.32.10
 (`0d3b96e46ce65af82ed74bc6f14883b33e1a0590`), macOS 27.0 (26A428), arm64,
-and Python 3.11.14. The IDE entry point and other builds remain unverified.
+and Python 3.11.14. A later live probe on Grok Build 3.34.8 found that tool
+hooks supplied a generation ID that differed from prompt and stop hooks. Turn
+roots ingested, but tool children did not correlate. Full turn/tool tracing on
+3.34.8 is not supported. The IDE entry point and remaining builds are unverified.
 
 ## Local setup
 
@@ -79,7 +82,7 @@ uv pip install --python .venv/bin/python pytest==8.4.2 ruff==0.14.8 mypy==1.19.0
 ```
 
 Component tests use synthetic events and a loopback HTTP receiver. Live checks on
-the build above used disposable project hooks and a local TraceRoot test project:
+Cursor 3.32.10 used disposable project hooks and a local TraceRoot test project:
 two turns shared a session, tool failures and cancellation were represented,
 metadata-only mode omitted content, and retry/replay preserved the logical trace.
 The installer is also covered with synthetic settings. Model-step boundaries,
