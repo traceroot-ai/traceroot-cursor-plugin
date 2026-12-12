@@ -54,9 +54,10 @@ generations retain available partial observations. A tool without an observed
 completion is marked unfinished, with its end inferred from the last turn
 observation. Timing uses hook arrival clocks and includes dispatch overhead.
 Inactivity for 24 hours can
-seal an inferred interruption. Model metadata is retained on the root; separate
-model child boundaries require live evidence. Delivery is best effort with frozen
-batch bytes, bounded retry and stable IDs. A successful HTTP response establishes
+seal an inferred interruption. The root records the last observed model ID
+(falling back to the model name); selected model parameters are not captured.
+Separate model child boundaries require live evidence. Delivery is best effort
+with frozen batch bytes, bounded retry and stable IDs. A successful HTTP response establishes
 queue acceptance, not trace visibility. Restarting the sender or invoking another
 hook resumes compatible pending work. No exactly-once delivery is promised.
 Each network attempt runs in a supervised process with a five-second deadline,
