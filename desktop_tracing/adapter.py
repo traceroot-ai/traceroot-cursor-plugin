@@ -18,6 +18,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
+MAX_TOOLS = 4096
 POLICY = "4:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
@@ -29,6 +30,7 @@ EVENTS = {
     "sessionEnd",
     "stop",
 }
+TOOL_EVENTS = {"preToolUse", "postToolUse", "postToolUseFailure"}
 SECRET = re.compile(
     r"(?i)(bearer\s+[^\s\"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"
     r"(?:api[_-]?key|password|token)[\"']?\s*[:=]\s*[\"']?[^\s\"',;}]+)"
@@ -41,6 +43,7 @@ TABLES = {
     "attempts integer, next_attempt real",
     "terminal": "id text primary key, expires real",
     "diagnostics": "reason text primary key, count integer",
+    "tools": "id text primary key, turn text, workspace text, expires real",
 }
 SQL_TOKENS = re.compile(r"[a-z_][a-z_0-9]*|[^ \t\r\n\f]")
 
@@ -78,7 +81,8 @@ def open_database(path: Path) -> sqlite3.Connection:
         namespace = db.execute("select value from metadata where name='namespace'").fetchone()
         if namespace is None:
             if db.execute(
-                "select 1 from turns union all select 1 from batches union all select 1 from terminal limit 1"
+                "select 1 from turns union all select 1 from batches union all select 1 from terminal "
+                "union all select 1 from tools limit 1"
             ).fetchone():
                 raise InvalidStateSchema("missing installation identity")
         elif not isinstance(namespace[0], str) or re.fullmatch(r"[a-f0-9]{32}", namespace[0]) is None:
@@ -224,6 +228,29 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
         db.execute("delete from batches where created < ? or attempts >= 20", (now - DAY,)).rowcount,
     )
     db.execute("delete from terminal where expires < ?", (now,))
+    db.execute("delete from tools where expires < ?", (now,))
+    count(
+        db,
+        "invalid_state",
+        db.execute(
+            "delete from tools where typeof(id) != 'text' or length(id) != 64 or id glob '*[^0-9a-f]*'"
+        ).rowcount,
+    )
+    # Invalid ownership becomes a content-free ambiguity marker, not a fresh
+    # opportunity to associate an old callback with a different turn.
+    count(
+        db,
+        "invalid_state",
+        db.execute(
+            "update tools set turn='',workspace='',expires=? "
+            "where typeof(expires) not in ('integer','real') or expires > ? "
+            "or typeof(turn) != 'text' or (turn != '' and "
+            "(length(turn) != 64 or turn glob '*[^0-9a-f]*')) "
+            "or typeof(workspace) != 'text' or (workspace != '' and "
+            "(length(workspace) != 64 or workspace glob '*[^0-9a-f]*'))",
+            (now + DAY, now + DAY),
+        ).rowcount,
+    )
 
 
 def redact_text(value: str, key: str) -> str:
@@ -257,9 +284,27 @@ def clean(value: Any, key: str) -> str:
     return json.dumps(text[:low] + " [truncated]", ensure_ascii=False)
 
 
+def workspace_id(payload: dict[str, Any]) -> str:
+    roots = payload.get("workspace_roots")
+    if (
+        not isinstance(roots, list)
+        or not 1 <= len(roots) <= 16
+        or any(
+            not isinstance(root, str) or not os.path.isabs(root) or len(root) > 4096 or "\0" in root
+            for root in roots
+        )
+    ):
+        return ""
+    return digest(json.dumps(sorted({os.path.normpath(root) for root in roots})))
+
+
 def observation(payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     result = {"event": payload["hook_event_name"], "time": time.time_ns()}
+    if payload["hook_event_name"] == "beforeSubmitPrompt" and (workspace := workspace_id(payload)):
+        result["workspace"] = workspace
     for field in ("tool_use_id", "tool_name", "model", "model_id", "status"):
+        if payload["hook_event_name"] in TOOL_EVENTS and field in ("model", "model_id"):
+            continue
         value = payload.get(field)
         if isinstance(value, str):
             result[field] = (
@@ -324,7 +369,9 @@ def make_batch(turn_id: str, session: str, events: list[dict[str, Any]], outcome
             attrs["traceroot.span.input"] = event["prompt"]
         if event["event"] == "afterAgentResponse" and "text" in event:
             attrs["traceroot.span.output"] = event["text"]
-        model = event.get("model_id") or event.get("model")
+        model = (
+            (event.get("model_id") or event.get("model")) if event["event"] not in TOOL_EVENTS else None
+        )
         if model:
             attrs["gen_ai.request.model"] = model
     root = span("Desktop turn", "AGENT", "root", start, end, attrs)
@@ -346,6 +393,10 @@ def make_batch(turn_id: str, session: str, events: list[dict[str, Any]], outcome
                 begin["time"] if begin else max(start, event["time"] - int(event["duration"] * 1e6))
             )
             values = {}
+            correlation = (begin or event).get("correlation", "generation")
+            values["traceroot.desktop.correlation"] = correlation
+            if correlation == "prompt_window":
+                values["traceroot.desktop.correlation_inferred"] = "true"
             for field, attr in (
                 ("tool_input", "traceroot.span.input"),
                 ("tool_output", "traceroot.span.output"),
@@ -371,7 +422,10 @@ def make_batch(turn_id: str, session: str, events: list[dict[str, Any]], outcome
             values = {
                 "traceroot.desktop.outcome": "unfinished",
                 "traceroot.desktop.end_inferred": "true",
+                "traceroot.desktop.correlation": begin.get("correlation", "generation"),
             }
+            if begin.get("correlation") == "prompt_window":
+                values["traceroot.desktop.correlation_inferred"] = "true"
             if "tool_input" in begin:
                 values["traceroot.span.input"] = begin["tool_input"]
             span(
@@ -430,6 +484,12 @@ def load_events(raw: str) -> list[dict[str, Any]]:
                     or not 0 <= value <= DAY * 1000
                 ):
                     raise ValueError("invalid duration")
+            elif field == "workspace":
+                if not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None:
+                    raise ValueError("invalid workspace")
+            elif field == "correlation":
+                if value not in ("generation", "prompt_window"):
+                    raise ValueError("invalid correlation")
             elif field not in (
                 *CONTENT_FIELDS,
                 "tool_use_id",
@@ -440,6 +500,96 @@ def load_events(raw: str) -> list[dict[str, Any]]:
             ) or not isinstance(value, str):
                 raise ValueError("invalid event field")
     return events
+
+
+def read_turn(
+    db: sqlite3.Connection, identity: str, session: str, now: float
+) -> list[dict[str, Any]] | None:
+    if not isinstance(identity, str) or re.fullmatch(r"[a-f0-9]{64}", identity) is None:
+        count(db, "invalid_state")
+        db.execute("delete from turns where id is ? and session=?", (identity, session))
+        return None
+    row = db.execute("select events from turns where id=? and session=?", (identity, session)).fetchone()
+    if row is None:
+        return None
+    try:
+        events = load_events(row[0])
+        if events[0]["event"] != "beforeSubmitPrompt":
+            raise ValueError("missing prompt")
+        return events
+    except (ValueError, TypeError):
+        count(db, "invalid_state")
+        db.execute("delete from turns where id=?", (identity,))
+        db.execute("insert or ignore into terminal values (?,?)", (identity, now + DAY))
+        return None
+
+
+def correlate_tool(
+    db: sqlite3.Connection,
+    payload: dict[str, Any],
+    identity: str,
+    session: str,
+    namespace: str,
+    now: float,
+) -> tuple[str, list[dict[str, Any]], str] | None:
+    tool = payload.get("tool_use_id")
+    if not isinstance(tool, str) or not tool:
+        count(db, "invalid_tool")
+        return None
+    key = digest(json.dumps([namespace, payload["conversation_id"], tool]))
+    workspace = workspace_id(payload)
+    direct = read_turn(db, identity, session, now)
+    if direct and direct[0].get("workspace") and direct[0]["workspace"] != workspace:
+        count(db, "tool_context")
+        return None
+    owner = db.execute("select turn,workspace from tools where id=?", (key,)).fetchone()
+    is_start = payload["hook_event_name"] == "preToolUse"
+    if owner:
+        if direct and owner[0] == identity and owner[1] == workspace:
+            return identity, direct, "generation"
+        if direct and is_start and owner[0] != identity:
+            # Canonical generations may reuse a tool ID. Preserve those
+            # observations, but no longer infer ownership for this reused ID.
+            db.execute("update tools set turn='',workspace='' where id=?", (key,))
+            return identity, direct, "generation"
+        if (
+            direct
+            and owner[0] == ""
+            and any(e["event"] == "preToolUse" and e.get("tool_use_id") == digest(tool) for e in direct)
+        ):
+            return identity, direct, "generation"
+        if (
+            not direct
+            and owner[0]
+            and workspace
+            and owner[1] == workspace
+            and payload["generation_id"] == payload["conversation_id"]
+        ):
+            owned = read_turn(db, owner[0], session, now)
+            if owned and owned[0].get("workspace") == workspace:
+                return owner[0], owned, "prompt_window"
+        count(db, "tool_unassigned")
+        return None
+    correlation = "generation"
+    if direct is None:
+        if not is_start or not workspace or payload["generation_id"] != payload["conversation_id"]:
+            count(db, "tool_unassigned")
+            return None
+        candidates = db.execute("select id from turns where session=? limit 2", (session,)).fetchall()
+        if len(candidates) != 1:
+            count(db, "tool_unassigned")
+            return None
+        identity = candidates[0][0]
+        direct = read_turn(db, identity, session, now)
+        if not direct or direct[0].get("workspace") != workspace:
+            count(db, "tool_context")
+            return None
+        correlation = "prompt_window"
+    if db.execute("select count(*) from tools").fetchone()[0] >= MAX_TOOLS:
+        count(db, "tool_limit")
+        return None
+    db.execute("insert into tools values (?,?,?,?)", (key, identity, workspace, now + DAY))
+    return identity, direct, correlation
 
 
 def recover(db: sqlite3.Connection, config: dict[str, Any] | None, now: float) -> None:
@@ -495,19 +645,19 @@ def record(home: Path, payload: dict[str, Any]) -> None:
         identity = digest(json.dumps([namespace[0], session, generation]))
         if redact_text(session, config["key"]) != session:
             session = "redacted-" + digest(session)
+        item = observation(payload, config)
+        if payload["hook_event_name"] in TOOL_EVENTS:
+            target = correlate_tool(db, payload, identity, session, namespace[0], now)
+            if target is None:
+                return
+            identity, events, item["correlation"] = target
+        else:
+            events = read_turn(db, identity, session, now) or []
+            if not events and payload["hook_event_name"] != "beforeSubmitPrompt":
+                return
         if db.execute("select 1 from terminal where id=?", (identity,)).fetchone():
             return
-        row = db.execute("select events from turns where id=?", (identity,)).fetchone()
-        if row is None and payload["hook_event_name"] != "beforeSubmitPrompt":
-            return
-        try:
-            events = load_events(row[0]) if row else []
-        except (ValueError, TypeError):
-            count(db, "invalid_state")
-            db.execute("delete from turns where id=?", (identity,))
-            db.execute("insert or ignore into terminal values (?,?)", (identity, now + DAY))
-            return
-        events.append(observation(payload, config))
+        events.append(item)
         raw = json.dumps(events, ensure_ascii=False)
         total = db.execute(
             "select coalesce(sum(length(cast(events as blob))),0) from turns where id != ?", (identity,)

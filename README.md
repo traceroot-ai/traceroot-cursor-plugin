@@ -30,6 +30,8 @@ assistant response, tool input, tool result and error text when supplied. Conten
 is bounded and common credential patterns are redacted best-effort. Content may
 still contain sensitive information; use `--metadata-only` to omit content.
 Raw thoughts, transcripts, email and workspace paths are not separately captured.
+Hashed workspace context and bounded tool ownership are retained locally for
+correlation; workspace fingerprints are not exported.
 The private configuration and durable queue are stored in
 `~/.traceroot-desktop`. Do not edit configuration while the sender runs; use the
 CLI to change destination or policy. Changes discard incompatible queued and
@@ -56,9 +58,28 @@ tools with correlatable IDs and durations become children. Aborted and failed
 generations retain available partial observations. A tool without an observed
 completion is marked unfinished, with its end inferred from the last turn
 observation. Timing uses hook arrival clocks and includes dispatch overhead.
-Inactivity for 24 hours can
-seal an inferred interruption. The root records the last observed model ID
-(falling back to the model name); selected model parameters are not captured.
+Direct generation matches are preferred. When a tool hook supplies the
+conversation ID as its generation ID, an observed tool start may instead be
+associated with the conversation's sole open prompt, requiring the same
+workspace context. Such children carry `traceroot.desktop.correlation` set to
+`prompt_window` and `traceroot.desktop.correlation_inferred` set to `true`.
+This is a best-effort association, not an authoritative native turn ID.
+On that fallback, unknown completions, ambiguous open turns and mismatched
+workspaces are dropped.
+
+Tool ownership prevents known late callbacks from moving into a newer turn.
+Frozen batches are never changed by late results; an unfinished tool can therefore
+remain incomplete after its native command finishes. Ownership retains at most
+4096 hashed IDs for 24 hours from first acceptance, including after disable or
+uninstall; new tools are dropped at capacity rather than evicting live owners.
+Canonical generations may reuse an ID, but inferred ownership for that ID then
+becomes ambiguous. A first-seen late start can still resemble a current start,
+and callbacks after ownership expires are outside that protection window.
+
+Inactivity for 24 hours can seal an inferred interruption. The root records the
+last model ID observed on a turn lifecycle hook (falling back to the model name);
+selected model parameters are not captured.
+Tool-hook model fields do not determine the root model.
 Separate model child boundaries require live evidence. Delivery is best effort
 with frozen batch bytes, bounded retry and stable IDs. A successful HTTP response establishes
 queue acceptance, not trace visibility. Restarting the sender or invoking another

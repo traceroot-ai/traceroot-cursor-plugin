@@ -658,3 +658,287 @@ def test_case_insensitive_state_objects_preserve_or_reject_correctly(tmp_path):
                 assert db.execute(
                     "select count from diagnostics where reason='database_reset'"
                 ).fetchone() == (1,)
+
+
+def scoped_event(kind, generation="a", **fields):
+    return event(kind, generation, workspace_roots=["/synthetic/workspace"], **fields)
+
+
+def stored_spans(home):
+    with adapter.state(home) as db:
+        batches = db.execute("select payload from batches order by created").fetchall()
+    return [
+        ExportTraceServiceRequest.FromString(raw).resource_spans[0].scope_spans[0].spans
+        for (raw,) in batches
+    ]
+
+
+def span_attributes(span):
+    return {item.key: item.value.string_value for item in span.attributes}
+
+
+def test_conversation_generation_tools_keep_two_turns_and_root_model(tmp_path):
+    config(tmp_path)
+    for generation in ["a", "b"]:
+        adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", generation, model_id="root-model"))
+        for suffix in ["read", "shell"]:
+            adapter.record(
+                tmp_path,
+                scoped_event(
+                    "preToolUse",
+                    "conversation",
+                    tool_use_id=generation + suffix,
+                    tool_name=suffix,
+                    model_id="untrusted-tool-model",
+                ),
+            )
+        adapter.record(tmp_path, scoped_event("stop", "conversation", status="completed"))
+        with adapter.state(tmp_path) as db:
+            assert db.execute("select count(*) from turns").fetchone() == (1,)
+        for suffix, terminal in [("read", "postToolUse"), ("shell", "postToolUseFailure")]:
+            adapter.record(
+                tmp_path,
+                scoped_event(
+                    terminal,
+                    "conversation",
+                    tool_use_id=generation + suffix,
+                    tool_name=suffix,
+                    tool_output="result",
+                    error_message="failure",
+                ),
+            )
+        adapter.record(tmp_path, scoped_event("stop", generation, status="completed"))
+    turns = stored_spans(tmp_path)
+    assert len(turns) == 2 and turns[0][0].trace_id != turns[1][0].trace_id
+    for spans in turns:
+        assert len(spans) == 3
+        assert span_attributes(spans[0])["gen_ai.request.model"] == "root-model"
+        assert spans[1].status.code != 2 and spans[2].status.code == 2
+        for child in spans[1:]:
+            assert child.parent_span_id == spans[0].span_id
+            assert span_attributes(child)["traceroot.desktop.correlation"] == "prompt_window"
+            assert span_attributes(child)["traceroot.desktop.correlation_inferred"] == "true"
+
+
+def test_late_owned_tool_never_moves_to_new_turn_or_changes_frozen_batch(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="old"))
+    adapter.record(tmp_path, scoped_event("stop", status="aborted"))
+    with adapter.state(tmp_path) as db:
+        original = db.execute("select payload from batches").fetchone()[0]
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "b"))
+    for generation in ["conversation", "b"]:
+        adapter.record(
+            tmp_path,
+            scoped_event(
+                "postToolUse",
+                generation,
+                tool_use_id="old",
+                tool_output="late private output",
+                duration=1,
+            ),
+        )
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="new"))
+    adapter.record(tmp_path, scoped_event("postToolUse", "conversation", tool_use_id="new"))
+    adapter.record(tmp_path, scoped_event("stop", "b", status="completed"))
+    turns = stored_spans(tmp_path)
+    assert len(turns[0]) == len(turns[1]) == 2
+    assert span_attributes(turns[0][1])["traceroot.desktop.outcome"] == "unfinished"
+    assert all("late private output" not in str(span) for turn in turns for span in turn)
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select payload from batches order by created").fetchone()[0] == original
+
+
+def test_fallback_requires_observed_start_and_unambiguous_workspace(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt"))
+    adapter.record(
+        tmp_path,
+        scoped_event(
+            "postToolUse", "conversation", tool_use_id="orphan", duration=5, tool_output="unattributed"
+        ),
+    )
+    adapter.record(tmp_path, event("preToolUse", "conversation", tool_use_id="no-workspace"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "unknown", tool_use_id="unknown"))
+    adapter.record(
+        tmp_path,
+        event(
+            "preToolUse",
+            "conversation",
+            tool_use_id="wrong-workspace",
+            workspace_roots=["/synthetic/other"],
+        ),
+    )
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "b"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="ambiguous"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "a", tool_use_id="direct"))
+    adapter.record(tmp_path, scoped_event("postToolUse", "a", tool_use_id="direct"))
+    for generation in ["a", "b"]:
+        adapter.record(tmp_path, scoped_event("stop", generation, status="completed"))
+    assert [len(turn) for turn in stored_spans(tmp_path)] == [2, 1]
+
+
+def test_known_tool_workspace_mismatch_and_direct_reuse_are_separate(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt"))
+    adapter.record(tmp_path, scoped_event("preToolUse", tool_use_id="reused"))
+    adapter.record(
+        tmp_path,
+        event(
+            "postToolUse",
+            "conversation",
+            tool_use_id="reused",
+            workspace_roots=["/synthetic/other"],
+            tool_output="wrong",
+        ),
+    )
+    adapter.record(tmp_path, scoped_event("stop", status="completed"))
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "b"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "b", tool_use_id="reused"))
+    adapter.record(
+        tmp_path,
+        scoped_event("postToolUse", "conversation", tool_use_id="reused", tool_output="ambiguous"),
+    )
+    adapter.record(
+        tmp_path, scoped_event("postToolUse", "b", tool_use_id="reused", tool_output="direct result")
+    )
+    adapter.record(tmp_path, scoped_event("stop", "b", status="completed"))
+    first, second = stored_spans(tmp_path)
+    assert len(first) == len(second) == 2
+    assert span_attributes(first[1])["traceroot.desktop.outcome"] == "unfinished"
+    assert span_attributes(second[1])["traceroot.span.output"] == '"direct result"'
+    assert span_attributes(second[1])["traceroot.desktop.correlation"] == "generation"
+
+
+def test_tool_ownership_survives_policy_purge_without_content(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", prompt="old private content"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="old"))
+    config(tmp_path, content=False)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "b", prompt="metadata canary"))
+    adapter.record(
+        tmp_path,
+        scoped_event(
+            "postToolUseFailure",
+            "conversation",
+            tool_use_id="old",
+            error_message="late canary",
+            duration=1,
+        ),
+    )
+    adapter.record(
+        tmp_path,
+        scoped_event("preToolUse", "conversation", tool_use_id="new", tool_input="metadata canary"),
+    )
+    adapter.record(
+        tmp_path,
+        scoped_event(
+            "postToolUseFailure", "conversation", tool_use_id="new", error_message="metadata canary"
+        ),
+    )
+    adapter.record(tmp_path, scoped_event("stop", "b", status="completed"))
+    turns = stored_spans(tmp_path)
+    assert len(turns) == 1 and len(turns[0]) == 2
+    assert "canary" not in str(turns) and "old private content" not in str(turns)
+    assert turns[0][1].status.code == 2
+    with adapter.state(tmp_path) as db:
+        owners = str(db.execute("select * from tools").fetchall())
+        assert "private" not in owners and "canary" not in owners
+        assert "/synthetic" not in owners and "conversation" not in owners
+
+
+def test_tool_ownership_is_bounded_and_expires(tmp_path, monkeypatch):
+    import time
+
+    config(tmp_path)
+    monkeypatch.setattr(adapter, "MAX_TOOLS", 2)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt"))
+    for tool in ["one", "two", "three"]:
+        adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id=tool))
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from tools").fetchone() == (2,)
+        assert db.execute("select count from diagnostics where reason='tool_limit'").fetchone() == (1,)
+        db.execute("update tools set expires=?", (time.time() - 1,))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="three"))
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from tools").fetchone() == (1,)
+
+
+def test_ownership_schema_upgrade_preserves_batches_and_requires_namespace(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt"))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        original = db.execute("select payload from batches").fetchone()[0]
+        namespace = db.execute("select value from metadata where name='namespace'").fetchone()
+        db.execute("drop table tools")
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select payload from batches").fetchone()[0] == original
+        assert db.execute("select value from metadata where name='namespace'").fetchone() == namespace
+        assert db.execute("select count(*) from tools").fetchone() == (0,)
+        db.execute("delete from batches")
+        db.execute("delete from terminal")
+        db.execute("insert into tools values (?,?,?,?)", ("a" * 64, "b" * 64, "c" * 64, 10**10))
+        db.execute("delete from metadata")
+    adapter.record(tmp_path, event("beforeSubmitPrompt", "fresh"))
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from tools").fetchone() == (0,)
+        assert db.execute("select count from diagnostics where reason='database_reset'").fetchone() == (
+            1,
+        )
+
+
+def test_invalid_owner_becomes_ambiguity_marker_without_reparenting(tmp_path):
+    import time
+
+    config(tmp_path)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="old"))
+    adapter.record(tmp_path, scoped_event("stop", status="aborted"))
+    with adapter.state(tmp_path) as db:
+        db.execute("update tools set turn='invalid',workspace='private-path',expires=?", (float("inf"),))
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "b"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="old"))
+    adapter.record(tmp_path, scoped_event("stop", "b", status="completed"))
+    assert [len(turn) for turn in stored_spans(tmp_path)] == [2, 1]
+    with adapter.state(tmp_path) as db:
+        turn, workspace, expires = db.execute("select turn,workspace,expires from tools").fetchone()
+        assert turn == workspace == "" and time.time() < expires <= time.time() + adapter.DAY
+
+
+def test_invalid_candidate_identity_cannot_poison_next_prompt(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt"))
+    with adapter.state(tmp_path) as db:
+        db.execute("update turns set id=null")
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="discard"))
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "b"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="valid"))
+    adapter.record(tmp_path, scoped_event("stop", "b", status="completed"))
+    assert len(stored_spans(tmp_path)[0]) == 2
+
+
+def test_terminal_conversation_id_does_not_block_later_degraded_tools(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "conversation"))
+    adapter.record(tmp_path, scoped_event("stop", "conversation", status="completed"))
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "b"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="new"))
+    adapter.record(tmp_path, scoped_event("postToolUse", "conversation", tool_use_id="new"))
+    adapter.record(tmp_path, scoped_event("stop", "b", status="completed"))
+    assert [len(turn) for turn in stored_spans(tmp_path)] == [1, 2]
+
+
+def test_legacy_prompt_has_no_fallback_and_long_tool_ids_remain_distinct(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="no-context"))
+    for tool in [None, "", 17]:
+        adapter.record(tmp_path, event("preToolUse", tool_use_id=tool))
+    for tool in ["x" * 1000 + "one", "x" * 1000 + "two"]:
+        adapter.record(tmp_path, event("preToolUse", tool_use_id=tool))
+        adapter.record(tmp_path, event("postToolUse", tool_use_id=tool))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    spans = stored_spans(tmp_path)[0]
+    assert len(spans) == 3 and spans[1].span_id != spans[2].span_id
