@@ -121,6 +121,46 @@ def launch(home: Path) -> None:
 
 
 UNCHANGED = object()
+WORKER_DRAIN_SECONDS = 10.0
+
+
+def drain_worker(home: Path) -> None:
+    """Wait while OFF for an already-loaded sender to release its lifetime lock."""
+    deadline = time.monotonic() + WORKER_DRAIN_SECONDS
+    while True:
+        try:
+            with sender_lock(home, blocking=False, filename="worker.lock"):
+                return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Sender did not stop; keep capture OFF and retry maintenance")
+            time.sleep(0.05)
+
+
+def _disable_locked(home: Path) -> None:
+    with sender_lock(home):
+        atomic_json(home / "config.json", {"enabled": False})
+        with state(home) as db:
+            reconcile(db, None, time.time())
+    # A worker owns worker.lock before taking sender.lock: never wait under sender.lock.
+    drain_worker(home)
+
+
+def configure(home: Path, config: dict[str, Any]) -> None:
+    with sender_lock(home, filename="configuration.lock"):
+        if config.get("enabled") is not True:
+            _disable_locked(home)
+            return
+        if read_config(home) is None:
+            drain_worker(home)
+        with sender_lock(home):
+            atomic_json(home / "config.json", config)
+            with state(home) as db:
+                reconcile(db, read_config(home), time.time())
+            if read_config(home) is None:
+                raise ValueError("Invalid configuration")
+        # The drained worker lock must be free when the child starts.
+        launch(home)
 
 
 def atomic_json(path: Path, data: dict, expected: object = UNCHANGED) -> None:
@@ -155,7 +195,20 @@ def owned_hook(entry: Any, home: Path) -> bool:
 
 
 def install(home: Path, hooks_file: Path, remove: bool = False) -> None:
+    with sender_lock(home, filename="configuration.lock"):
+        if remove:
+            _disable_locked(home)
+        else:
+            if read_config(home) is not None:
+                raise ValueError("Stop agents and disable capture before install or runtime update")
+            drain_worker(home)
+        _install_locked(home, hooks_file, remove)
+
+
+def _install_locked(home: Path, hooks_file: Path, remove: bool) -> None:
     with sender_lock(home):
+        if read_config(home) is not None:
+            raise ValueError("Keep capture disabled throughout installation")
         existing = hooks_file.read_bytes() if hooks_file.exists() else None
         settings = json.loads(existing) if existing is not None else {"version": 1, "hooks": {}}
         if not isinstance(settings, dict) or settings.get("version", 1) != 1:
@@ -224,26 +277,17 @@ def main() -> None:
         send(home)
     elif args.action in ("install", "uninstall"):
         install(home, args.hooks_file, remove=args.action == "uninstall")
-        if args.action == "install" and read_config(home):
-            launch(home)
     else:
-        with sender_lock(home):
-            config: dict[str, Any] = {"enabled": False}
-            if args.action == "enable":
-                config = {
-                    "enabled": True,
-                    "endpoint": args.endpoint,
-                    "key": getpass.getpass("Dedicated project key: "),
-                    "content": not args.metadata_only,
-                    "loopback_test": args.loopback_test,
-                }
-            atomic_json(home / "config.json", config)
-            with state(home) as db:
-                reconcile(db, read_config(home), time.time())
-            if args.action == "enable" and read_config(home) is None:
-                raise SystemExit("Invalid configuration")
+        config: dict[str, Any] = {"enabled": False}
         if args.action == "enable":
-            launch(home)
+            config = {
+                "enabled": True,
+                "endpoint": args.endpoint,
+                "key": getpass.getpass("Dedicated project key: "),
+                "content": not args.metadata_only,
+                "loopback_test": args.loopback_test,
+            }
+        configure(home, config)
 
 
 if __name__ == "__main__":

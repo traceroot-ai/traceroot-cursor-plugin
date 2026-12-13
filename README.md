@@ -1,12 +1,13 @@
 # traceroot-cursor-plugin
 
 Opt-in local desktop agent tracing for TraceRoot using version 1 JSON hooks.
-Validated with synthetic prompts in the Agents Window on Cursor 3.32.10
-(`0d3b96e46ce65af82ed74bc6f14883b33e1a0590`), macOS 27.0 (26A428), arm64,
-and Python 3.11.14. A later live probe on Grok Build 3.34.8 found that tool
-hooks supplied a generation ID that differed from prompt and stop hooks. Turn
-roots ingested, but tool children did not correlate. Full turn/tool tracing on
-3.34.8 is not supported. The IDE entry point and remaining builds are unverified.
+Validated with synthetic prompts in the Agents Window on Grok Build 3.34.14
+(`7150af14776f93fecc5aa6e07b0ad37930f6e920`), macOS 27.0 (26A428), arm64,
+and Python 3.11.14. This host supplies the conversation ID as the tool generation
+ID; tool children use the inferred prompt-window association described below.
+The earlier implementation lost tool children on 3.34.8. The corrected adapter
+has not been rerun on that build. The IDE entry point and other builds remain
+unverified. This is a limited desktop preview.
 
 ## Local setup
 
@@ -43,7 +44,14 @@ open content. An already transmitted request cannot be recalled.
 .venv/bin/python -m desktop_tracing.cli uninstall
 ```
 
-Run install again after updating the environment to refresh owned hook entries.
+Before updating the runtime, stop active agents and run `disable` with the old
+runtime. Keep capture off while updating the environment, then run `install`
+with the new runtime to refresh owned hook entries, and only then enable.
+Install refuses enabled capture. Disable, install, uninstall and enable from
+off wait up to ten seconds for an existing sender to exit. If that wait times
+out, keep capture off and retry maintenance after the sender exits. These
+operations serialize current-version CLI writers; concurrent old CLI writers,
+in-flight old hooks and external configuration edits are outside that contract.
 Uninstall removes owned entries, disables capture and discards queued content.
 A backup of the previous hooks settings is retained alongside the settings.
 Unrelated hook entries are preserved.
@@ -103,9 +111,16 @@ uv pip install --python .venv/bin/python pytest==8.4.2 ruff==0.14.8 mypy==1.19.0
 ```
 
 Component tests use synthetic events and a loopback HTTP receiver. Live checks on
-Cursor 3.32.10 used disposable project hooks and a local TraceRoot test project:
-two turns shared a session, tool failures and cancellation were represented,
-metadata-only mode omitted content, and retry/replay preserved the logical trace.
+Grok Build 3.34.14 used gated user hooks in a disposable workspace and a local
+TraceRoot test project. Two completed turns, a cancellation and a metadata-only
+turn shared one session; roots, tool failures and inferred tool children were
+visible in TraceRoot. Cancellation retained an unfinished child; a native late
+completion was not observed. Metadata-only canaries were absent from queued
+protobuf, SQLite and API content. The exact native error-message canary premise
+was not established. Across 24 hook invocations, candidate subprocess p95 was
+135 ms (maximum 156 ms), exceeding the 100 ms target; this excludes total host
+dispatch overhead. Retry/replay has synthetic coverage and earlier native
+coverage; it was not repeated with this corrected adapter.
 The installer is also covered with synthetic settings. Model-step boundaries,
 generation-level errors, hosted ingest and downstream replay effects remain
 unverified. Closing the desktop window can resume under a new generation without
