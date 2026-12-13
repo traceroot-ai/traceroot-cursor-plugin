@@ -907,6 +907,20 @@ def test_invalid_owner_becomes_ambiguity_marker_without_reparenting(tmp_path):
         assert turn == workspace == "" and time.time() < expires <= time.time() + adapter.DAY
 
 
+def test_negative_owner_expiry_cannot_reassign_an_old_tool(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="old"))
+    adapter.record(tmp_path, scoped_event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        db.execute("update tools set expires=-1")
+    adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "b"))
+    adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="old"))
+    adapter.record(tmp_path, scoped_event("postToolUse", "conversation", tool_use_id="old"))
+    adapter.record(tmp_path, scoped_event("stop", "b", status="completed"))
+    assert [len(turn) for turn in stored_spans(tmp_path)] == [2, 1]
+
+
 def test_invalid_candidate_identity_cannot_poison_next_prompt(tmp_path):
     config(tmp_path)
     adapter.record(tmp_path, scoped_event("beforeSubmitPrompt"))

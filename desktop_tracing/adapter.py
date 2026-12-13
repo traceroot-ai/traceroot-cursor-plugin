@@ -228,7 +228,6 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
         db.execute("delete from batches where created < ? or attempts >= 20", (now - DAY,)).rowcount,
     )
     db.execute("delete from terminal where expires < ?", (now,))
-    db.execute("delete from tools where expires < ?", (now,))
     count(
         db,
         "invalid_state",
@@ -243,7 +242,7 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
         "invalid_state",
         db.execute(
             "update tools set turn='',workspace='',expires=? "
-            "where typeof(expires) not in ('integer','real') or expires > ? "
+            "where typeof(expires) not in ('integer','real') or expires < 0 or expires > ? "
             "or typeof(turn) != 'text' or (turn != '' and "
             "(length(turn) != 64 or turn glob '*[^0-9a-f]*')) "
             "or typeof(workspace) != 'text' or (workspace != '' and "
@@ -251,6 +250,7 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
             (now + DAY, now + DAY),
         ).rowcount,
     )
+    db.execute("delete from tools where expires < ?", (now,))
 
 
 def redact_text(value: str, key: str) -> str:
