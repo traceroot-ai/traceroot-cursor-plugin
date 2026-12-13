@@ -55,6 +55,9 @@ in-flight old hooks and external configuration edits are outside that contract.
 Uninstall removes owned entries, disables capture and discards queued content.
 A backup of the previous hooks settings is retained alongside the settings.
 Unrelated hook entries are preserved.
+Preservation applies to settings and entries; JSON formatting and file permissions
+may change. The backup records settings immediately before each successful hook
+update. Uninstall leaves that backup rather than restoring an earlier backup file.
 Close other editors of the hooks file during install, update or uninstall.
 Conflict checks are optimistic; external writers do not participate in the
 adapter's locks and can race a final file replacement.

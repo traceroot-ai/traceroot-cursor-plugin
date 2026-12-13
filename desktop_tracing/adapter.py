@@ -451,6 +451,9 @@ def seal(
 ) -> None:
     payload = make_batch(identity, session, events, outcome)
     total = db.execute("select coalesce(sum(length(payload)),0) from batches").fetchone()[0]
+    total += db.execute(
+        "select coalesce(sum(length(cast(events as blob))),0) from turns where id != ?", (identity,)
+    ).fetchone()[0]
     if len(payload) <= MAX_TURN and total + len(payload) <= MAX_QUEUE:
         db.execute(
             "insert or ignore into batches values (?,?,?,?,?,?,?)",
