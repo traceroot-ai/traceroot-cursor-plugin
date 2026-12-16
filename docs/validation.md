@@ -1,0 +1,63 @@
+# Native validation
+
+[Back to the README](../README.md)
+
+## Compatibility
+
+Validated with synthetic prompts in the Agents Window on Grok Build 3.34.14
+(`7150af14776f93fecc5aa6e07b0ad37930f6e920`), macOS 27.0 (26A428), arm64,
+and Python 3.11.14. This host supplies the conversation ID as the tool generation
+ID; tool children use the inferred prompt-window association described in
+[Sending and retries](../README.md#sending-and-retries).
+The earlier implementation lost tool children on 3.34.8. The corrected adapter
+has not been rerun on that build. The IDE entry point and other builds remain
+unverified. This is a limited desktop preview.
+
+## Demonstrated behavior
+
+Native validation of adapter implementation `c8643e6` used Grok Build 3.34.14,
+gated user hooks, synthetic prompts in a disposable workspace and a seeded local TraceRoot
+project. Nine marked generations, including one with capture disabled, produced
+eight AGENT roots and thirteen TOOL children across two sessions. Immutable
+protobuf, full API responses and Chrome agreed. All thirteen tools disclosed
+inferred prompt-window association; model identification remained on the root.
+
+Two completed turns shared a session, including a failed Shell followed by a
+successful Shell. Actual Stop during a running command produced an aborted root
+with no fabricated answer and an unfinished tool child. Metadata-only content
+was absent from an open SQLite snapshot and final protobuf/API while model,
+topology and failed-tool status remained. The positive Read result supplied a
+path/content-length summary; file-byte capture and the exact native
+error-message canary premise remain unverified. A marked native turn while
+capture was OFF produced no new batch, send or trace.
+
+A native turn captured during a controlled local 503 outage retained identical
+batch bytes, identity and creation time through an owned sender restart. Natural
+retry delivered the batch. An exact replay was processed by the worker without
+changing the logical stored tree or count; downstream exactly-once effects were
+not inspected. Two conversations overlapped at the generation level with
+separate sessions and markers. Their Shell intervals did not overlap.
+
+Actual installation started OFF, repeated installation preserved unrelated
+settings, and an OFF-state command-path update was qualified before explicit
+re-enable and a native Read/Shell smoke. Both interpreter paths resolved to the
+same binary. Product uninstall removed owned entries/configuration and purged
+open/queued content; a separate guarded test harness restored the original
+user-hook and backup bytes and modes. This does not establish a native update
+across different runtime binaries with an old worker still loaded.
+
+## Latency
+
+The two 24-call enabled-capture samples had candidate-subprocess p95 values of
+132.573 ms and 126.308 ms, with maxima of 322.561 ms and 141.936 ms. Both exceed
+the 100 ms target. A separate seven-call post-update smoke had p95/max 68.567 ms;
+it does not replace those failed samples or the historical 135 ms p95 result.
+These measurements exclude the test gate and host dispatch; they are not a
+whole-host latency benchmark or evidence of an unavoidable upstream floor.
+
+## Remaining gaps
+
+Individual model-step boundaries, generation-level errors, actual native late
+callbacks, tab/session closure, live 24-hour inactivity recovery, hosted ingest
+and downstream replay effects remain unverified. Restart alone does not seal a
+still-active generation. This remains a limited desktop preview.
