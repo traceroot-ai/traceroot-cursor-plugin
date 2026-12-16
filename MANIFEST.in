@@ -1,0 +1,8 @@
+include README.md LICENSE pyproject.toml uv.lock
+recursive-include desktop_tracing *.py
+recursive-include docs *.md
+recursive-include tests *.py
+recursive-include scripts *.py *.sh
+include .cursor-plugin/plugin.json
+include hooks/hooks.json
+global-exclude __pycache__ *.py[cod] .DS_Store
