@@ -113,18 +113,46 @@ uv pip install --python .venv/bin/python pytest==8.4.2 ruff==0.14.8 mypy==1.19.0
 .venv/bin/mypy desktop_tracing
 ```
 
-Component tests use synthetic events and a loopback HTTP receiver. Live checks on
-Grok Build 3.34.14 used gated user hooks in a disposable workspace and a local
-TraceRoot test project. Two completed turns, a cancellation and a metadata-only
-turn shared one session; roots, tool failures and inferred tool children were
-visible in TraceRoot. Cancellation retained an unfinished child; a native late
-completion was not observed. Metadata-only canaries were absent from queued
-protobuf, SQLite and API content. The exact native error-message canary premise
-was not established. Across 24 hook invocations, candidate subprocess p95 was
-135 ms (maximum 156 ms), exceeding the 100 ms target; this excludes total host
-dispatch overhead. Retry/replay has synthetic coverage and earlier native
-coverage; it was not repeated with this corrected adapter.
-The installer is also covered with synthetic settings. Model-step boundaries,
-generation-level errors, hosted ingest and downstream replay effects remain
-unverified. Closing the desktop window can resume under a new generation without
-a terminal event for the old one; restart alone does not seal that old generation.
+Component tests use synthetic events and a loopback HTTP receiver. Native
+validation of adapter implementation `c8643e6` used Grok Build 3.34.14, gated user
+hooks, synthetic prompts in a disposable workspace and a seeded local TraceRoot
+project. Nine marked generations, including one with capture disabled, produced
+eight AGENT roots and thirteen TOOL children across two sessions. Immutable
+protobuf, full API responses and Chrome agreed. All thirteen tools disclosed
+inferred prompt-window association; model identification remained on the root.
+
+Two completed turns shared a session, including a failed Shell followed by a
+successful Shell. Actual Stop during a running command produced an aborted root
+with no fabricated answer and an unfinished tool child. Metadata-only content
+was absent from an open SQLite snapshot and final protobuf/API while model,
+topology and failed-tool status remained. The positive Read result supplied a
+path/content-length summary; file-byte capture and the exact native
+error-message canary premise remain unverified. A marked native turn while
+capture was OFF produced no new batch, send or trace.
+
+A native turn captured during a controlled local 503 outage retained identical
+batch bytes, identity and creation time through an owned sender restart. Natural
+retry delivered the batch. An exact replay was processed by the worker without
+changing the logical stored tree or count; downstream exactly-once effects were
+not inspected. Two conversations overlapped at the generation level with
+separate sessions and markers. Their Shell intervals did not overlap.
+
+Actual installation started OFF, repeated installation preserved unrelated
+settings, and an OFF-state command-path update was qualified before explicit
+re-enable and a native Read/Shell smoke. Both interpreter paths resolved to the
+same binary. Product uninstall removed owned entries/configuration and purged
+open/queued content; a separate guarded test harness restored the original
+user-hook and backup bytes and modes. This does not establish a native update
+across different runtime binaries with an old worker still loaded.
+
+The two 24-call enabled-capture samples had candidate-subprocess p95 values of
+132.573 ms and 126.308 ms, with maxima of 322.561 ms and 141.936 ms. Both exceed
+the 100 ms target. A separate seven-call post-update smoke had p95/max 68.567 ms;
+it does not replace those failed samples or the historical 135 ms p95 result.
+These measurements exclude the test gate and host dispatch; they are not a
+whole-host latency benchmark or evidence of an unavoidable upstream floor.
+
+Individual model-step boundaries, generation-level errors, actual native late
+callbacks, tab/session closure, live 24-hour inactivity recovery, hosted ingest
+and downstream replay effects remain unverified. Restart alone does not seal a
+still-active generation. This remains a limited desktop preview.
