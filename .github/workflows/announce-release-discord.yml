@@ -99,4 +99,3 @@ jobs:
             -d "$payload" \
             "$WEBHOOK_URL"
           echo "Announced ${TAG} to Discord."
-
