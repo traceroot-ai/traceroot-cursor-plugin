@@ -172,7 +172,11 @@ The native run exercised adapter implementation `c8643e6` against a seeded local
 TraceRoot project. Both 24-call enabled-capture samples exceeded the 100 ms
 latency target (p95 132.573 ms and 126.308 ms). See [native validation](docs/validation.md)
 for the exact environment, demonstrated behavior, failed samples and remaining
-gaps. Documentation changes do not establish a new native or hosted-ingest run.
+gaps. A separate distribution smoke at `aa017d2` demonstrated local plugin
+discovery and a CLI user-hook turn delivered to a synthetic loopback receiver.
+Two plugin-only turns produced no callbacks; the cause remains unconfirmed.
+That smoke does not repeat the seeded TraceRoot acceptance or establish hosted
+ingest, Marketplace approval or a latency improvement.
 
 ## Releases
 

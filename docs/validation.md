@@ -55,6 +55,39 @@ it does not replace those failed samples or the historical 135 ms p95 result.
 These measurements exclude the test gate and host dispatch; they are not a
 whole-host latency benchmark or evidence of an unavoidable upstream floor.
 
+## Distribution validation
+
+Implementation `aa017d2` adds the Python CLI, private runtime registration and
+plugin packaging. The capture/state/OTLP adapter bytes remain identical to
+`c8643e6`; CLI maintenance and interpreter startup changed. All 83 component
+tests, Ruff lint/format, runtime mypy, real wheel/source builds, version/tag and
+artifact checks, Twine and workflow syntax checks passed locally. These checks
+do not establish GitHub Actions execution, registry publication or Marketplace
+approval.
+
+On the same Grok Build 3.34.14 Mac, a temporary local plugin appeared with all
+seven hooks. Two marked synthetic turns completed Read/Shell actions but produced
+no admitted gate events or batch, including a fresh chat after a window reload.
+The dispatch cause remains unconfirmed. Discovery does not qualify plugin-only
+capture or hosted Marketplace behavior.
+
+With the CLI user-hook compatibility path, one marked native turn admitted seven
+callbacks and produced one immutable batch with an AGENT root, inferred Read and
+Shell children and root model identification. Delivery was to an owned synthetic
+loopback receiver, not TraceRoot ingestion. All seven callbacks returned zero;
+their candidate-subprocess median was 54.883 ms and p95/max 91.968 ms. This small
+smoke excludes the gate/host and does not replace the two failed 24-call samples.
+Native duplicate suppression across ordinary plugin/user-hook commands was not
+established by the gated harness; installed component tests qualify that static
+configuration guard.
+
+The supported setup registers both the runtime and owned user hooks while OFF.
+Runtime-only `install --plugin` requires separate host dispatch qualification.
+Product uninstall/drain/purge completed; the guarded test harness then restored
+original global hook/backup bytes and modes, original absence of the temporary
+plugin/runtime registration and the original desktop view/draft. All owned
+receivers/senders stopped. Other plugins were left untouched.
+
 ## Remaining gaps
 
 Individual model-step boundaries, generation-level errors, actual native late

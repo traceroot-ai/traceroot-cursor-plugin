@@ -21,6 +21,9 @@ python3 scripts/release.py check
 The example prepares the next patch version; it does not create a tag, release
 or PR. The first release may use the current initial version without a bump.
 Open a version-bump PR and review its diff, release notes and upgrade sequence.
+The three file replacements are not a filesystem transaction. If a write fails,
+inspect and restore the partial version edits from Git before retrying; the
+mandatory check rejects mixed versions.
 CI on pull requests and main checks version agreement, Ruff, mypy and component
 tests, then builds and validates the wheel/source archive on Linux and macOS.
 These are package/component checks, not native desktop acceptance.
