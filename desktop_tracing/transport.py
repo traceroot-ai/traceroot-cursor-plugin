@@ -23,7 +23,7 @@ def deliver(endpoint: str, key: str, payload: bytes) -> tuple[int, str]:
     header = json.dumps({"endpoint": endpoint, "key": key, "parent": os.getpid()}).encode() + b"\n"
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "desktop_tracing.transport"],
+            [sys.executable, "-I", "-m", "desktop_tracing.transport"],
             input=header + payload,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

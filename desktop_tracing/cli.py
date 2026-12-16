@@ -112,7 +112,7 @@ def send_once(home: Path) -> float | None:
 
 def launch(home: Path) -> None:
     subprocess.Popen(
-        [sys.executable, "-m", "desktop_tracing.cli", "--home", str(home), "send"],
+        [sys.executable, "-I", "-m", "desktop_tracing.cli", "--home", str(home), "send"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -191,6 +191,8 @@ def owned_hook(entry: Any, home: Path) -> bool:
         args = shlex.split(entry["command"])
     except ValueError:
         return False
+    if args[1:2] == ["-I"]:
+        args = args[:1] + args[2:]
     return (
         len(args) == 6
         and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?w?", Path(args[0]).name) is not None
@@ -254,7 +256,7 @@ def _install_locked(home: Path, hooks_file: Path, remove: bool) -> None:
         if not isinstance(hooks, dict) or any(not isinstance(v, list) for v in hooks.values()):
             raise ValueError("Invalid hooks file")
         marker = f"-m desktop_tracing.cli --home {shlex.quote(str(home))} hook"
-        command = shlex.quote(sys.executable) + " " + marker
+        command = shlex.quote(sys.executable) + " -I " + marker
         for name in EVENTS:
             entries = hooks.get(name, [])
             retained = [entry for entry in entries if not owned_hook(entry, home)]

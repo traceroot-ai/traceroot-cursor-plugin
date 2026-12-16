@@ -4,10 +4,53 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from desktop_tracing import adapter, cli
+from desktop_tracing import transport
+
+
+def test_installed_subprocesses_keep_python_isolation(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda args, **kwargs: calls.append(args))
+    cli.launch(tmp_path)
+    assert calls == [
+        [sys.executable, "-I", "-m", "desktop_tracing.cli", "--home", str(tmp_path), "send"]
+    ]
+    calls.clear()
+    monkeypatch.setattr(
+        transport.subprocess,
+        "run",
+        lambda args, **kwargs: (
+            calls.append(args) or SimpleNamespace(returncode=0, stdout=b'{"status":200}')
+        ),
+    )
+    assert transport.deliver("https://example.invalid", "test-only", b"synthetic") == (200, "")
+    assert calls == [[sys.executable, "-I", "-m", "desktop_tracing.transport"]]
+
+
+def test_isolated_user_hook_migrates_old_command_and_uninstalls(tmp_path):
+    home, hooks = tmp_path / "private", tmp_path / "hooks.json"
+    old = shlex.join([sys.executable, "-m", "desktop_tracing.cli", "--home", str(home), "hook"])
+    hooks.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "hooks": {"beforeSubmitPrompt": [{"command": old}, {"command": "other-plugin"}]},
+            }
+        )
+    )
+    cli.install(home, hooks)
+    entries = json.loads(hooks.read_text())["hooks"]["beforeSubmitPrompt"]
+    assert len(entries) == 2
+    owned = [e for e in entries if cli.owned_hook(e, home)]
+    assert len(owned) == 1
+    assert shlex.split(owned[0]["command"])[1] == "-I"
+    assert cli.owned_hook({"command": old}, home)
+    cli.install(home, hooks, remove=True)
+    assert json.loads(hooks.read_text())["hooks"]["beforeSubmitPrompt"] == [{"command": "other-plugin"}]
 
 
 def test_plugin_install_does_not_touch_user_settings(tmp_path):
