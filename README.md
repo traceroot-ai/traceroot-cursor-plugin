@@ -174,6 +174,14 @@ latency target (p95 132.573 ms and 126.308 ms). See [native validation](docs/val
 for the exact environment, demonstrated behavior, failed samples and remaining
 gaps. Documentation changes do not establish a new native or hosted-ingest run.
 
+## Releases
+
+Package, lockfile and plugin versions are checked together. Version bumps go
+through review; publishing a matching GitHub release triggers checked-artifact
+Python publication and the shared release announcement. Marketplace submission
+is separate. See [release instructions](docs/releasing.md), including the
+required account/environment setup before the first publication.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
