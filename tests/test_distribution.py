@@ -70,6 +70,18 @@ def test_plugin_install_does_not_touch_user_settings(tmp_path):
     assert not (home / "config.json").exists()
 
 
+def test_default_install_registers_runtime_and_owned_user_hooks(tmp_path):
+    home, hooks = tmp_path / "private", tmp_path / "hooks.json"
+    cli.install(home, hooks)
+    assert (home / "python-path").read_text() == sys.executable + "\n"
+    settings = json.loads(hooks.read_text())
+    assert set(settings["hooks"]) == adapter.EVENTS
+    assert all(cli.owned_hook(entries[0], home) for entries in settings["hooks"].values())
+    assert adapter.read_config(home) is None
+    cli.install(home, hooks, remove=True)
+    assert not (home / "python-path").exists()
+
+
 def test_plugin_uninstall_purges_content_and_keeps_legacy_settings(tmp_path, monkeypatch):
     home, hooks = tmp_path / "private", tmp_path / "hooks.json"
     cli.install(home, hooks)

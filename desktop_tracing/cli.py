@@ -215,12 +215,16 @@ def install(home: Path, hooks_file: Path, remove: bool = False, plugin: bool = F
                 else:
                     if read_config(home) is not None:
                         raise ValueError("Keep capture disabled throughout installation")
-                    executable = sys.executable
-                    if not Path(executable).is_absolute() or "\n" in executable or "\r" in executable:
-                        raise ValueError("Invalid Python executable")
-                    atomic_text(home / "python-path", executable + "\n")
+                    _register_runtime_locked(home)
         else:
             _install_locked(home, hooks_file, remove)
+
+
+def _register_runtime_locked(home: Path) -> None:
+    executable = sys.executable
+    if not Path(executable).is_absolute() or "\n" in executable or "\r" in executable:
+        raise ValueError("Invalid Python executable")
+    atomic_text(home / "python-path", executable + "\n")
 
 
 def _purge_locked(home: Path) -> None:
@@ -274,6 +278,8 @@ def _install_locked(home: Path, hooks_file: Path, remove: bool) -> None:
         atomic_json(hooks_file, settings, expected=existing)
         if remove:
             _purge_locked(home)
+        else:
+            _register_runtime_locked(home)
 
 
 def main() -> None:

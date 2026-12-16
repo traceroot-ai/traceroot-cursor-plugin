@@ -24,13 +24,14 @@ checkout containing this adapter:
 
 ```sh
 uv tool install --python 3.11.14 .
-traceroot-cursor install --plugin
+traceroot-cursor install
 ```
 
-Plugin installation registers the interpreter in the private local state
-directory; it leaves user hooks untouched and keeps capture OFF. For local
-review, copy the plugin files into Cursor's local plugin directory, then reload
-the desktop window as described in [plugin setup](docs/distribution.md).
+The CLI registers its interpreter and owned user hooks while capture stays OFF.
+Those user hooks provide the desktop compatibility path; plugin callbacks skip
+events already covered by them. For local review, copy the plugin files into
+Cursor's local plugin directory, then reload the desktop window as described in
+[plugin setup](docs/distribution.md).
 After a Marketplace listing is approved, install that listing through the same
 settings. See [plugin setup and maintenance](docs/distribution.md) for details.
 
@@ -83,11 +84,10 @@ traceroot-cursor uninstall
 Before updating the runtime, stop active agents and run `disable` with the old
 runtime. Keep capture off while updating the environment, then run `install`
 with the new runtime to refresh owned hook entries, and only then enable.
-For the plugin route, use `install --plugin` and `uninstall --plugin`; these
-operate on runtime/configuration without changing the user hooks file. Disable
-capture before removing the plugin from Cursor, then uninstall the Python tool
-with `uv tool uninstall traceroot-desktop`. See [distribution](docs/distribution.md)
-for the complete sequence and migration between routes.
+Use the same `install`/`uninstall` commands with either route. Disable capture
+and uninstall owned hooks before removing the plugin from Cursor, then remove
+the Python tool with `uv tool uninstall traceroot-desktop`. See
+[distribution](docs/distribution.md) for the complete sequence.
 Install refuses enabled capture. Disable, install, uninstall and enable from
 off wait up to ten seconds for an existing sender to exit. If that wait times
 out, keep capture off and retry maintenance after the sender exits. These
