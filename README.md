@@ -13,17 +13,46 @@ includes inferred tool association and a failed latency target. See
 
 ## Installation
 
-Requires Python 3.11 and [uv](https://docs.astral.sh/uv/). From a checkout
-containing `desktop_tracing/`, create an isolated environment from the runtime
-lockfile:
+Requires Python 3.11 and [uv](https://docs.astral.sh/uv/). The Python package
+provides the `traceroot-cursor` CLI used by both installation routes.
+
+### Cursor plugin
+
+The repository contains the plugin manifest and hooks for Marketplace review;
+the plugin has not been submitted or listed. Install the Python CLI from a
+checkout containing this adapter:
+
+```sh
+uv tool install --python 3.11.14 .
+traceroot-cursor install --plugin
+```
+
+Plugin installation registers the interpreter in the private local state
+directory; it leaves user hooks untouched and keeps capture OFF. For local
+review, copy the plugin files into Cursor's local plugin directory, then reload
+the desktop window as described in [plugin setup](docs/distribution.md).
+After a Marketplace listing is approved, install that listing through the same
+settings. See [plugin setup and maintenance](docs/distribution.md) for details.
+
+### Direct Python CLI
+
+For user hooks without a marketplace plugin, use the same installed CLI:
+
+```sh
+uv tool install --python 3.11.14 .
+traceroot-cursor install
+```
+
+This registers owned entries in `~/.cursor/hooks.json`; tracing stays OFF until
+explicitly enabled. Reload the desktop window after installation. If your shell
+cannot find the CLI, run `uv tool update-shell` and open a new terminal.
+
+For development from a checkout, the existing module entry point also works:
 
 ```sh
 uv sync --locked --python 3.11.14
 .venv/bin/python -m desktop_tracing.cli install
 ```
-
-Install registers owned entries in `~/.cursor/hooks.json`; tracing stays off
-until explicitly enabled. Reload the desktop window after installation.
 
 ## Configuration
 
@@ -31,7 +60,7 @@ In a disposable test account, enable tracing with a dedicated project ingest
 key from [TraceRoot](https://app.traceroot.ai):
 
 ```sh
-.venv/bin/python -m desktop_tracing.cli enable --endpoint https://app.traceroot.ai
+traceroot-cursor enable --endpoint https://app.traceroot.ai
 ```
 
 Enter the key at the prompt. For a self-hosted deployment, set `--endpoint` to
@@ -46,14 +75,19 @@ open content. An already transmitted request cannot be recalled.
 ## Updating and uninstalling
 
 ```sh
-.venv/bin/python -m desktop_tracing.cli status
-.venv/bin/python -m desktop_tracing.cli disable
-.venv/bin/python -m desktop_tracing.cli uninstall
+traceroot-cursor status
+traceroot-cursor disable
+traceroot-cursor uninstall
 ```
 
 Before updating the runtime, stop active agents and run `disable` with the old
 runtime. Keep capture off while updating the environment, then run `install`
 with the new runtime to refresh owned hook entries, and only then enable.
+For the plugin route, use `install --plugin` and `uninstall --plugin`; these
+operate on runtime/configuration without changing the user hooks file. Disable
+capture before removing the plugin from Cursor, then uninstall the Python tool
+with `uv tool uninstall traceroot-desktop`. See [distribution](docs/distribution.md)
+for the complete sequence and migration between routes.
 Install refuses enabled capture. Disable, install, uninstall and enable from
 off wait up to ten seconds for an existing sender to exit. If that wait times
 out, keep capture off and retry maintenance after the sender exits. These

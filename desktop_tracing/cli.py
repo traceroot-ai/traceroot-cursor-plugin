@@ -164,11 +164,15 @@ def configure(home: Path, config: dict[str, Any]) -> None:
 
 
 def atomic_json(path: Path, data: dict, expected: object = UNCHANGED) -> None:
+    atomic_text(path, json.dumps(data, indent=2), expected)
+
+
+def atomic_text(path: Path, data: str, expected: object = UNCHANGED) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w") as stream:
-            json.dump(data, stream, indent=2)
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         if expected is not UNCHANGED:
@@ -194,7 +198,7 @@ def owned_hook(entry: Any, home: Path) -> bool:
     )
 
 
-def install(home: Path, hooks_file: Path, remove: bool = False) -> None:
+def install(home: Path, hooks_file: Path, remove: bool = False, plugin: bool = False) -> None:
     with sender_lock(home, filename="configuration.lock"):
         if remove:
             _disable_locked(home)
@@ -202,7 +206,40 @@ def install(home: Path, hooks_file: Path, remove: bool = False) -> None:
             if read_config(home) is not None:
                 raise ValueError("Stop agents and disable capture before install or runtime update")
             drain_worker(home)
-        _install_locked(home, hooks_file, remove)
+        if plugin:
+            with sender_lock(home):
+                if remove:
+                    _purge_locked(home)
+                else:
+                    if read_config(home) is not None:
+                        raise ValueError("Keep capture disabled throughout installation")
+                    executable = sys.executable
+                    if not Path(executable).is_absolute() or "\n" in executable or "\r" in executable:
+                        raise ValueError("Invalid Python executable")
+                    atomic_text(home / "python-path", executable + "\n")
+        else:
+            _install_locked(home, hooks_file, remove)
+
+
+def _purge_locked(home: Path) -> None:
+    (home / "python-path").unlink(missing_ok=True)
+    (home / "config.json").unlink(missing_ok=True)
+    with state(home) as db:
+        reconcile(db, None, time.time())
+
+
+def user_hook_registered(home: Path, hooks_file: Path, kind: Any) -> bool:
+    try:
+        settings = json.loads(hooks_file.read_bytes())
+        entries = settings.get("hooks", {}).get(kind, [])
+        if settings.get("version", 1) != 1 or not isinstance(entries, list):
+            return True
+        return any(owned_hook(entry, home) for entry in entries)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, TypeError, AttributeError):
+        # An unknown inventory must not create a second capture path.
+        return True
 
 
 def _install_locked(home: Path, hooks_file: Path, remove: bool) -> None:
@@ -234,9 +271,7 @@ def _install_locked(home: Path, hooks_file: Path, remove: bool) -> None:
             atomic_json(backup, json.loads(existing))
         atomic_json(hooks_file, settings, expected=existing)
         if remove:
-            (home / "config.json").unlink(missing_ok=True)
-            with state(home) as db:
-                reconcile(db, None, time.time())
+            _purge_locked(home)
 
 
 def main() -> None:
@@ -250,6 +285,9 @@ def main() -> None:
     parser.add_argument("--endpoint")
     parser.add_argument("--metadata-only", action="store_true")
     parser.add_argument("--loopback-test", action="store_true")
+    parser.add_argument(
+        "--plugin", action="store_true", help="Use marketplace hooks without editing user hooks"
+    )
     args = parser.parse_args()
     home = args.home.resolve()
     if args.action == "hook":
@@ -261,9 +299,10 @@ def main() -> None:
                 reply = {"continue": True}
             elif kind == "preToolUse":
                 reply = {"permission": "allow"}
-            record(home, payload)
-            if read_config(home):
-                launch(home)
+            if not args.plugin or not user_hook_registered(home, args.hooks_file, kind):
+                record(home, payload)
+                if read_config(home):
+                    launch(home)
         except Exception:
             # With no known event, an empty successful response can block a
             # permission hook. A non-2 failure exit lets the host continue.
@@ -276,7 +315,7 @@ def main() -> None:
     elif args.action == "send":
         send(home)
     elif args.action in ("install", "uninstall"):
-        install(home, args.hooks_file, remove=args.action == "uninstall")
+        install(home, args.hooks_file, remove=args.action == "uninstall", plugin=args.plugin)
     else:
         config: dict[str, Any] = {"enabled": False}
         if args.action == "enable":
