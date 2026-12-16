@@ -96,19 +96,35 @@ def artifacts(root: Path, directory: Path, value: str) -> None:
             if not member.isfile():
                 raise ValueError("Source archive must contain regular files only")
             name = str(PurePosixPath(*path.parts[1:]))
-            allowed = name in [
-                "LICENSE",
-                "README.md",
-                "MANIFEST.in",
-                "pyproject.toml",
-                "uv.lock",
-                "setup.cfg",
-                "PKG-INFO",
-                ".cursor-plugin/plugin.json",
-                "hooks/hooks.json",
-            ] or re.fullmatch(
-                r"(?:desktop_tracing|tests|scripts)/[^/.][^/]*\.(?:py|sh)|docs/[^/.][^/]*\.md|traceroot_desktop\.egg-info/[A-Za-z_.]+",
-                name,
+            allowed = (
+                name
+                in [
+                    "LICENSE",
+                    "README.md",
+                    "MANIFEST.in",
+                    "pyproject.toml",
+                    "uv.lock",
+                    "setup.cfg",
+                    "PKG-INFO",
+                    ".cursor-plugin/plugin.json",
+                    "hooks/hooks.json",
+                ]
+                or re.fullmatch(
+                    r"(?:desktop_tracing|tests|scripts)/[^/.][^/]*\.(?:py|sh)|docs/[^/.][^/]*\.md",
+                    name,
+                )
+                or name
+                in {
+                    "traceroot_desktop.egg-info/" + item
+                    for item in [
+                        "PKG-INFO",
+                        "SOURCES.txt",
+                        "dependency_links.txt",
+                        "entry_points.txt",
+                        "requires.txt",
+                        "top_level.txt",
+                    ]
+                }
             )
             if not allowed:
                 raise ValueError("Unexpected source archive file: " + name)

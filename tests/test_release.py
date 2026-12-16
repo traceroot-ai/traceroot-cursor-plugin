@@ -1,7 +1,10 @@
 import importlib.util
+import io
 import json
 import subprocess
 import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -72,4 +75,67 @@ def test_artifact_directory_rejects_unexpected_files(project):
     directory.mkdir()
     (directory / "private.txt").write_text("synthetic")
     with pytest.raises(ValueError, match="exactly one wheel"):
+        release.artifacts(project, directory, "0.1.0")
+
+
+@pytest.fixture
+def distributions(project):
+    for name in ["desktop_tracing/__init__.py", "hooks/hooks.json", "scripts/hook.sh"]:
+        path = project / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("synthetic fixture\n")
+    directory = project / "dist"
+    directory.mkdir()
+    stem = "traceroot_desktop-0.1.0"
+    info = stem + ".dist-info/"
+    wheel = directory / (stem + "-py3-none-any.whl")
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr(
+            "desktop_tracing/__init__.py", (project / "desktop_tracing/__init__.py").read_bytes()
+        )
+        for name in ["licenses/LICENSE", "WHEEL", "top_level.txt", "RECORD"]:
+            archive.writestr(info + name, "synthetic fixture\n")
+        archive.writestr(info + "METADATA", "Name: traceroot-desktop\nVersion: 0.1.0\n")
+        archive.writestr(
+            info + "entry_points.txt", "[console_scripts]\ntraceroot-cursor = desktop_tracing.cli:main\n"
+        )
+    sdist = directory / (stem + ".tar.gz")
+    files = {
+        str(p.relative_to(project)): p.read_bytes()
+        for p in project.rglob("*")
+        if p.is_file() and not p.is_relative_to(directory)
+    }
+    files["traceroot_desktop.egg-info/PKG-INFO"] = b"Name: traceroot-desktop\nVersion: 0.1.0\n"
+    return project, directory, wheel, sdist, files
+
+
+def write_source_archive(path, files):
+    with tarfile.open(path, "w:gz") as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo("traceroot_desktop-0.1.0/" + name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+
+
+def test_standard_setuptools_metadata_is_accepted(distributions):
+    project, directory, _, sdist, files = distributions
+    write_source_archive(sdist, files)
+    release.artifacts(project, directory, "0.1.0")
+
+
+@pytest.mark.parametrize("extra", [".env", "traceroot_desktop.egg-info/private.txt", "../escape.py"])
+def test_source_archive_rejects_unexpected_files(distributions, extra):
+    project, directory, _, sdist, files = distributions
+    files[extra] = b"synthetic fixture"
+    write_source_archive(sdist, files)
+    with pytest.raises(ValueError):
+        release.artifacts(project, directory, "0.1.0")
+
+
+def test_wheel_rejects_unexpected_files(distributions):
+    project, directory, wheel, sdist, files = distributions
+    write_source_archive(sdist, files)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("private.txt", "synthetic fixture")
+    with pytest.raises(ValueError, match="Unexpected wheel contents"):
         release.artifacts(project, directory, "0.1.0")
