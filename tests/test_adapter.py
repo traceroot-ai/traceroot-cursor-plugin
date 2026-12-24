@@ -322,6 +322,62 @@ def test_malformed_escaped_credential_values_do_not_leak_partial_words(text):
     assert "[redacted]" in result
 
 
+@pytest.mark.parametrize("field", ["secret", "client_secret", "authorization", "password"])
+@pytest.mark.parametrize("shape", ["prefix", "suffix", "jsonl", "truncated"])
+def test_surrounded_json_credentials_are_redacted_before_persistence(tmp_path, field, shape):
+    config(tmp_path)
+    text = json.dumps({field: "synthetic-surrounded-value"})
+    text = {
+        "prefix": "hello\n" + text,
+        "suffix": text + "\nhello",
+        "jsonl": text + '\n{"safe": "hello"}',
+        "truncated": '{"safe": "hello", "' + field + '": "synthetic-surrounded-value"',
+    }[shape]
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="read the test fixture"))
+    adapter.record(tmp_path, event("preToolUse", tool_use_id="tool", tool_name="Shell"))
+    adapter.record(
+        tmp_path,
+        event("postToolUse", tool_use_id="tool", tool_output=json.dumps({"output": text}), duration=1),
+    )
+    with adapter.state(tmp_path) as db:
+        opened = db.execute("select events from turns").fetchone()[0].encode()
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        payload = db.execute("select payload from batches").fetchone()[0]
+    for content in (opened, payload):
+        assert b"synthetic-surrounded-value" not in content
+        assert b"hello" in content
+        assert b"[redacted]" in content
+
+
+@pytest.mark.parametrize("field", ["password", "token"])
+@pytest.mark.parametrize(
+    "container", [["synthetic-container-value"], {"v": "synthetic-container-value"}]
+)
+@pytest.mark.parametrize("pretty", [False, True])
+def test_surrounded_credential_containers_preserve_safe_neighbours(field, container, pretty):
+    text = "prefix\n" + json.dumps({field: container, "token_count": 12}, indent=2 if pretty else None)
+    result = adapter.clean(json.dumps({"output": text + "\nhello"}), "test-only")
+    assert "synthetic-container-value" not in result
+    assert "prefix" in result and "hello" in result and "token_count" in result
+    assert "[redacted]" in result
+
+
+@pytest.mark.parametrize(
+    "text", ['password=["synthetic-container-value"', 'token={\n"v": "synthetic-container-value"']
+)
+def test_truncated_credential_container_masks_remaining_text(text):
+    result = adapter.clean("hello " + text, "test-only")
+    assert "synthetic-container-value" not in result
+    assert "hello" in result and "[redacted]" in result
+
+
+@pytest.mark.parametrize("scheme", ["Basic", "Bearer"])
+def test_authorization_assignment_redacts_scheme_and_value(scheme):
+    result = adapter.redact_text("Authorization: " + scheme + " synthetic-credential hello", "test-only")
+    assert result == "[redacted] hello"
+
+
 @pytest.mark.parametrize("status", ["completed", "aborted", "error"])
 def test_closing_generating_chat_retains_later_terminal_observations(tmp_path, status):
     config(tmp_path)
@@ -367,7 +423,11 @@ def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path
 
 @pytest.mark.parametrize(
     "old_policy",
-    ["4:content-16KiB:metadata-secret-redaction:24h", "5:content-16KiB:metadata-secret-redaction:24h"],
+    [
+        "4:content-16KiB:metadata-secret-redaction:24h",
+        "5:content-16KiB:metadata-secret-redaction:24h",
+        "6:content-16KiB:metadata-secret-redaction:24h",
+    ],
 )
 def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch, old_policy):
     config(tmp_path)

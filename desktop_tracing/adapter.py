@@ -19,7 +19,7 @@ DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
-POLICY = "6:content-16KiB:metadata-secret-redaction:24h"
+POLICY = "7:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -31,14 +31,18 @@ EVENTS = {
     "stop",
 }
 TOOL_EVENTS = {"preToolUse", "postToolUse", "postToolUseFailure"}
+SECRET_NAME = r"(?:api[_-]?key|password|token|authorization|secret)"
+SECRET_ASSIGNMENT = SECRET_NAME + r"""[\\"']*\s*[:=]\s*"""
 SECRET = re.compile(
     r"""(?i)(bearer\s+[^\s"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"""
-    r"""(?:api[_-]?key|password|token)[\\"']*\s*[:=]\s*"""
-    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
+    + SECRET_ASSIGNMENT
+    + r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
+    r"""(?:Basic|Bearer)\s+[^\s"',;}]+|"""
     r"""\\"[^\s\\"',;}]*\\"|\\'[^\s\\"',;}]*\\'|"""
     r"""\\+["'][^\r\n]*|["'][^\r\n]*|[^\s"',;}]+))"""
 )
-SECRET_FIELD = re.compile(r"(?i)(?:api[_-]?key|password|token|authorization|secret)$")
+SECRET_FIELD = re.compile("(?i)" + SECRET_NAME + "$")
+SECRET_CONTAINER = re.compile("(?i)" + SECRET_ASSIGNMENT + r"(?=[{\[])")
 TABLES = {
     "metadata": "name text primary key, value text",
     "turns": "id text primary key, session text, binding text, events text, updated real",
@@ -263,7 +267,21 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
 
 
 def redact_text(value: str, key: str) -> str:
-    return SECRET.sub("[redacted]", value.replace(key, "[redacted]")).encode(errors="replace").decode()
+    value = value.replace(key, "[redacted]")
+    pieces: list[str] = []
+    position = 0
+    for match in SECRET_CONTAINER.finditer(value):
+        if match.start() < position:
+            continue
+        try:
+            _, end = json.JSONDecoder().raw_decode(value, match.end())
+        except (ValueError, RecursionError):
+            # A truncated credential container has no safe closing boundary.
+            end = len(value)
+        pieces.extend((value[position : match.start()], "[redacted]"))
+        position = end
+    pieces.append(value[position:])
+    return SECRET.sub("[redacted]", "".join(pieces)).encode(errors="replace").decode()
 
 
 def clean(value: Any, key: str) -> str:
