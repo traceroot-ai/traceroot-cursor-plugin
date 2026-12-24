@@ -19,6 +19,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 0
+      - name: Verify tagged commit is merged into main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
         with:
           version: 0.11.25
@@ -41,6 +44,8 @@ jobs:
           uv build --no-sources
           uv run --no-sync python scripts/release.py check --artifacts dist
           uv run --no-sync twine check dist/*
+      - name: Verify clean distribution installs
+        run: uv run --no-sync python scripts/check_install.py dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: python-distributions

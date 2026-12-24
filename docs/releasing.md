@@ -26,6 +26,10 @@ inspect and restore the partial version edits from Git before retrying; the
 mandatory check rejects mixed versions.
 CI on pull requests and main checks version agreement, Ruff, mypy and component
 tests, then builds and validates the wheel/source archive on Linux and macOS.
+Each distribution is installed into a separate clean runtime outside the checkout.
+The installed CLI is checked for disabled capture, repeated installation without
+duplicate hooks, permission-hook replies and preservation of unrelated settings
+through uninstall. These checks use disposable homes and do not enable capture.
 These are package/component checks, not native desktop acceptance.
 
 After review and merge, tag the approved exact commit as `vX.Y.Z` and explicitly
@@ -37,9 +41,13 @@ branch or guess the target from a moving branch name.
 
 `.github/workflows/pypi-publish.yml` runs on `release: published`. Its first job
 checks out the release tag, validates its version, installs the locked runtime,
-runs checks/tests and builds both distributions. The artifact check rejects
+runs checks/tests and builds both distributions. It rejects a tagged commit that
+is not an ancestor of `main`, including an unmerged feature-branch release.
+The artifact check rejects
 unexpected files and stale source bytes. Only those validated artifacts are
-uploaded for the publication job; that job downloads them without rebuilding.
+uploaded after both clean-install checks pass; the publication job downloads
+them without rebuilding. Pushing a tag alone does not upload a package: the
+matching GitHub release must be explicitly published.
 
 The `publish` job uses PyPI Trusted Publishing through GitHub OIDC, with
 `id-token: write` limited to that job. It has no stored registry token. Before
@@ -52,6 +60,11 @@ the first release, a maintainer must:
    release tags. Declaring the environment in YAML does not configure approval
    rules or prove that the publisher/account exists.
 4. Confirm the release workflow and package checks on the exact release commit.
+
+For a new project, configure a pending trusted publisher in the PyPI account
+before the first upload; an absent public package does not establish that its
+name is available. Keep the same owner, repository, workflow and environment
+values listed above. Verify these account settings directly before publishing.
 
 Once a version is actually available on PyPI, users can install it directly:
 

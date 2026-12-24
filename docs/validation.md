@@ -94,3 +94,16 @@ Individual model-step boundaries, generation-level errors, actual native late
 callbacks, tab/session closure, live 24-hour inactivity recovery, hosted ingest
 and downstream replay effects remain unverified. Restart alone does not seal a
 still-active generation. This remains a limited desktop preview.
+
+## Component checks
+
+Component tests use synthetic events and a loopback HTTP receiver.
+
+```sh
+uv sync --locked --python 3.11.14
+uv pip install --python .venv/bin/python pytest==8.4.2 ruff==0.14.8 mypy==1.19.0
+.venv/bin/python -m pytest -q
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/mypy desktop_tracing
+```

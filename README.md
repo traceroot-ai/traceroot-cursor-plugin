@@ -13,67 +13,27 @@ includes inferred tool association and a failed latency target. See
 
 ## Installation
 
-Requires Python 3.11 and [uv](https://docs.astral.sh/uv/). The Python package
-provides the `traceroot-cursor` CLI used by both installation routes.
+Install [uv](https://docs.astral.sh/uv/). The adapter requires Python 3.11;
+uv downloads it automatically when needed. The Python package provides the
+`traceroot-cursor` CLI.
 
-### Cursor plugin
-
-The repository contains the plugin manifest and hooks for Marketplace review;
-the plugin has not been submitted or listed. Install the Python CLI from a
-checkout containing this adapter:
+Install from a reviewed checkout containing the adapter:
 
 ```sh
 uv tool install --python 3.11.14 .
 traceroot-cursor install
 ```
 
-The CLI registers its interpreter and owned user hooks while capture stays OFF.
-Those user hooks provide the desktop compatibility path; plugin callbacks skip
-events already covered by them. For local review, copy the plugin files into
-Cursor's local plugin directory, then reload the desktop window as described in
-[plugin setup](docs/distribution.md).
-After a Marketplace listing is approved, install that listing through the same
-settings. See [plugin setup and maintenance](docs/distribution.md) for details.
+This registers owned entries in `~/.cursor/hooks.json` and its interpreter;
+tracing stays OFF until explicitly enabled. Reload the desktop window after
+installation. If your shell cannot find the CLI, run `uv tool update-shell`
+and open a new terminal.
 
-### Direct Python CLI
+The Marketplace route is not available for this preview. For local plugin
+review and setup, see [plugin installation](docs/distribution.md). CLI-installed
+user hooks provide the demonstrated desktop compatibility path.
 
-For user hooks without a marketplace plugin, use the same installed CLI:
-
-```sh
-uv tool install --python 3.11.14 .
-traceroot-cursor install
-```
-
-This registers owned entries in `~/.cursor/hooks.json`; tracing stays OFF until
-explicitly enabled. Reload the desktop window after installation. If your shell
-cannot find the CLI, run `uv tool update-shell` and open a new terminal.
-
-For development from a checkout, the existing module entry point also works:
-
-```sh
-uv sync --locked --python 3.11.14
-.venv/bin/python -m desktop_tracing.cli install
-```
-
-## Configuration
-
-In a disposable test account, enable tracing with a dedicated project ingest
-key from [TraceRoot](https://app.traceroot.ai):
-
-```sh
-traceroot-cursor enable --endpoint https://app.traceroot.ai
-```
-
-Enter the key at the prompt. For a self-hosted deployment, set `--endpoint` to
-your TraceRoot base URL. To omit content, add `--metadata-only` when enabling.
-See [Privacy](#privacy) before enabling capture.
-
-The private configuration and durable queue are stored in
-`~/.traceroot-desktop`. Do not edit configuration while the sender runs; use the
-CLI to change destination or policy. Changes discard incompatible queued and
-open content. An already transmitted request cannot be recalled.
-
-## Updating and uninstalling
+### Updating and uninstalling
 
 ```sh
 traceroot-cursor status
@@ -102,6 +62,24 @@ update. Uninstall leaves that backup rather than restoring an earlier backup fil
 Close other editors of the hooks file during install, update or uninstall.
 Conflict checks are optimistic; external writers do not participate in the
 adapter's locks and can race a final file replacement.
+
+## Configuration
+
+In a disposable test account, enable tracing with a dedicated project ingest
+key from [TraceRoot](https://app.traceroot.ai):
+
+```sh
+traceroot-cursor enable --endpoint https://app.traceroot.ai
+```
+
+Enter the key at the prompt. For a self-hosted deployment, set `--endpoint` to
+your TraceRoot base URL. To omit content, add `--metadata-only` when enabling.
+See [Privacy](#privacy) before enabling capture.
+
+The private configuration and durable queue are stored in
+`~/.traceroot-desktop`. Do not edit configuration while the sender runs; use the
+CLI to change destination or policy. Changes discard incompatible queued and
+open content. An already transmitted request cannot be recalled.
 
 ## Sending and retries
 
@@ -153,38 +131,6 @@ still contain sensitive information; use `--metadata-only` to omit content.
 Raw thoughts, transcripts, email and workspace paths are not separately captured.
 Hashed workspace context and bounded tool ownership are retained locally for
 correlation; workspace fingerprints are not exported.
-
-## Development
-
-Component tests use synthetic events and a loopback HTTP receiver.
-
-```sh
-uv pip install --python .venv/bin/python pytest==8.4.2 ruff==0.14.8 mypy==1.19.0
-.venv/bin/python -m pytest -q
-.venv/bin/ruff check .
-.venv/bin/ruff format --check .
-.venv/bin/mypy desktop_tracing
-```
-
-## Validation
-
-The native run exercised adapter implementation `c8643e6` against a seeded local
-TraceRoot project. Both 24-call enabled-capture samples exceeded the 100 ms
-latency target (p95 132.573 ms and 126.308 ms). See [native validation](docs/validation.md)
-for the exact environment, demonstrated behavior, failed samples and remaining
-gaps. A separate distribution smoke at `aa017d2` demonstrated local plugin
-discovery and a CLI user-hook turn delivered to a synthetic loopback receiver.
-Two plugin-only turns produced no callbacks; the cause remains unconfirmed.
-That smoke does not repeat the seeded TraceRoot acceptance or establish hosted
-ingest, Marketplace approval or a latency improvement.
-
-## Releases
-
-Package, lockfile and plugin versions are checked together. Version bumps go
-through review; publishing a matching GitHub release triggers checked-artifact
-Python publication and the shared release announcement. Marketplace submission
-is separate. See [release instructions](docs/releasing.md), including the
-required account/environment setup before the first publication.
 
 ## License
 

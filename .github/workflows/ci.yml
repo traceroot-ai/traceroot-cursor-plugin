@@ -43,3 +43,5 @@ jobs:
           uv build --no-sources
           uv run --no-sync python scripts/release.py check --artifacts dist
           uv run --no-sync twine check dist/*
+      - name: Verify clean distribution installs
+        run: uv run --no-sync python scripts/check_install.py dist
