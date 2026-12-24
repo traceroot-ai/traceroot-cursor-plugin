@@ -18,7 +18,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterator
 
-from .adapter import EVENTS, count, read_config, reconcile, record, recover, state
+from .adapter import EVENTS, count, parse_config, read_config, reconcile, record, recover, state
 from .transport import deliver
 
 
@@ -153,6 +153,8 @@ def configure(home: Path, config: dict[str, Any]) -> None:
             return
         if read_config(home) is None:
             drain_worker(home)
+        if parse_config(config) is None:
+            raise ValueError("Invalid configuration")
         with sender_lock(home):
             atomic_json(home / "config.json", config)
             with state(home) as db:

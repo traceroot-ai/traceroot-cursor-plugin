@@ -12,6 +12,55 @@ from desktop_tracing import adapter, cli
 from desktop_tracing import transport
 
 
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"endpoint": "http://not-loopback.example"},
+        {"endpoint": "https://example.invalid/unsupported"},
+        {"content": "yes"},
+        {"key": "invalid key with spaces"},
+    ],
+)
+def test_rejected_enable_preserves_previous_configuration_and_capture(
+    tmp_path, monkeypatch, existing, change
+):
+    home = tmp_path / "private"
+    values = {"enabled": True, "endpoint": "https://example.invalid", "key": "original-project-key"}
+    if existing:
+        cli.atomic_json(home / "config.json", values)
+        adapter.record(
+            home,
+            {"hook_event_name": "beforeSubmitPrompt", "conversation_id": "c", "generation_id": "g"},
+        )
+        adapter.record(
+            home,
+            {
+                "hook_event_name": "stop",
+                "conversation_id": "c",
+                "generation_id": "g",
+                "status": "completed",
+            },
+        )
+    before = {
+        path.name: path.read_bytes()
+        for path in (home / "config.json", home / "state.sqlite")
+        if path.exists()
+    }
+    launches = []
+    monkeypatch.setattr(cli, "launch", lambda _: launches.append(True))
+    with pytest.raises(ValueError, match="Invalid configuration"):
+        cli.configure(home, {**values, **change})
+    after = {
+        path.name: path.read_bytes()
+        for path in (home / "config.json", home / "state.sqlite")
+        if path.exists()
+    }
+    assert after == before
+    assert not launches
+    assert (adapter.read_config(home) is not None) == existing
+
+
 def test_installed_subprocesses_keep_python_isolation(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(cli.subprocess, "Popen", lambda args, **kwargs: calls.append(args))

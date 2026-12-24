@@ -80,6 +80,8 @@ The private configuration and durable queue are stored in
 `~/.traceroot-desktop`. Do not edit configuration while the sender runs; use the
 CLI to change destination or policy. Changes discard incompatible queued and
 open content. An already transmitted request cannot be recalled.
+Invalid endpoint, key or content settings are rejected before replacing a
+working configuration or discarding its queued content.
 
 ## Sending and retries
 
@@ -110,6 +112,9 @@ Inactivity for 24 hours can seal an inferred interruption. The root records the
 last model ID observed on a turn lifecycle hook (falling back to the model name);
 selected model parameters are not captured.
 Tool-hook model fields do not determine the root model.
+Closing a chat tab while its reported final status is `generating` leaves the
+turn open for later tool results and the terminal `stop` event. Without a later
+terminal event, the existing inactivity recovery still applies.
 Separate model child boundaries require live evidence. Delivery is best effort
 with frozen batch bytes, bounded retry and stable IDs. A successful HTTP response establishes
 queue acceptance, not trace visibility. Restarting the sender or invoking another
@@ -128,6 +133,9 @@ Enablement records prompt, assistant response, tool input, tool result and error
 text when supplied. Content is bounded and common credential patterns are
 redacted best-effort. Content may
 still contain sensitive information; use `--metadata-only` to omit content.
+JSON-encoded content is decoded recursively for redaction and its formatting
+may be normalized. A redaction-policy update discards incompatible queued
+content instead of rewriting or sending it under the new policy.
 Raw thoughts, transcripts, email and workspace paths are not separately captured.
 Hashed workspace context and bounded tool ownership are retained locally for
 correlation; workspace fingerprints are not exported.

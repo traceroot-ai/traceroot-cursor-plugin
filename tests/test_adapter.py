@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 from desktop_tracing import adapter
@@ -242,6 +243,112 @@ def test_structured_secret_values_and_valid_json():
         bounded = adapter.clean(text, "dedicated-project-key")
         assert len(bounded.encode()) <= 16384
         assert json.loads(bounded).endswith("[truncated]")
+
+
+@pytest.mark.parametrize("encodings", range(5))
+def test_json_encoded_tool_credentials_are_redacted_before_persistence(tmp_path, encodings):
+    config(tmp_path)
+    text = json.dumps(
+        {"password": "synthetic password with spaces", "api_key": "synthetic-json-key", "safe": "hello"}
+    )
+    output = json.dumps({"output": text, "exitCode": 0})
+    for _ in range(encodings):
+        output = json.dumps(output)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="read the test fixture"))
+    adapter.record(tmp_path, event("preToolUse", tool_use_id="tool", tool_name="Shell"))
+    adapter.record(
+        tmp_path,
+        event("postToolUse", tool_use_id="tool", tool_name="Shell", tool_output=output, duration=1),
+    )
+    with adapter.state(tmp_path) as db:
+        opened = db.execute("select events from turns").fetchone()[0]
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        payload = db.execute("select payload from batches").fetchone()[0]
+    for content in (opened.encode(), payload):
+        assert b"synthetic password with spaces" not in content
+        assert b"synthetic-json-key" not in content
+        assert b"hello" in content
+        assert b"[redacted]" in content
+
+
+def test_escaped_json_metadata_assignment_is_redacted():
+    text = r"prefix {\"password\":\"synthetic-metadata-value\"} suffix"
+    result = adapter.redact_text(text, "dedicated-project-key")
+    assert "synthetic-metadata-value" not in result
+    assert "prefix" in result and "suffix" in result
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        'password="synthetic value with spaces"',
+        "token='synthetic value with spaces'",
+        r'api_key="synthetic \"quoted\" value"',
+    ],
+)
+def test_quoted_plain_text_credentials_are_fully_redacted(value):
+    assert adapter.redact_text("prefix " + value + " suffix", "test-only") == (
+        "prefix [redacted] suffix"
+    )
+
+
+@pytest.mark.parametrize("status", ["completed", "aborted", "error"])
+def test_closing_generating_chat_retains_later_terminal_observations(tmp_path, status):
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="work after tab closure"))
+    adapter.record(tmp_path, event("preToolUse", tool_use_id="tool", tool_name="Shell"))
+    adapter.record(tmp_path, event("sessionEnd", reason="user_close", final_status="generating"))
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from batches").fetchone()[0] == 0
+        assert db.execute("select count(*) from turns").fetchone()[0] == 1
+    adapter.record(
+        tmp_path,
+        event("postToolUse", tool_use_id="tool", tool_name="Shell", tool_output="done", duration=1),
+    )
+    adapter.record(tmp_path, event("afterAgentResponse", text="late response"))
+    adapter.record(tmp_path, event("stop", status=status))
+    with adapter.state(tmp_path) as db:
+        payload = db.execute("select payload from batches").fetchone()[0]
+        assert db.execute("select count(*) from turns").fetchone()[0] == 0
+    spans = ExportTraceServiceRequest.FromString(payload).resource_spans[0].scope_spans[0].spans
+    attrs = [{a.key: a.value.string_value for a in span.attributes} for span in spans]
+    assert len(spans) == 2
+    assert attrs[0]["traceroot.desktop.outcome"] == status
+    assert "late response" in attrs[0]["traceroot.span.output"]
+    assert "done" in attrs[1]["traceroot.span.output"]
+    assert "traceroot.desktop.end_inferred" not in attrs[1]
+
+
+def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path, monkeypatch):
+    config(tmp_path)
+    now = adapter.time.time()
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="unfinished work"))
+    adapter.record(tmp_path, event("sessionEnd", final_status="generating"))
+    monkeypatch.setattr(adapter.time, "time", lambda: now + adapter.DAY + 1)
+    adapter.record(tmp_path, {"hook_event_name": "unrecognized"})
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from turns").fetchone()[0] == 0
+        payload = db.execute("select payload from batches").fetchone()[0]
+    root = ExportTraceServiceRequest.FromString(payload).resource_spans[0].scope_spans[0].spans[0]
+    attrs = {a.key: a.value.string_value for a in root.attributes}
+    assert attrs["traceroot.desktop.outcome"] == "interrupted"
+    assert attrs["traceroot.desktop.inferred"] == "true"
+
+
+def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch):
+    config(tmp_path)
+    current = adapter.POLICY
+    monkeypatch.setattr(adapter, "POLICY", "4:content-16KiB:metadata-secret-redaction:24h")
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="old policy"))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from batches").fetchone()[0] == 1
+    monkeypatch.setattr(adapter, "POLICY", current)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", "new", prompt="new policy"))
+    with adapter.state(tmp_path) as db:
+        assert db.execute("select count(*) from batches").fetchone()[0] == 0
+        assert db.execute("select count(*) from turns").fetchone()[0] == 1
 
 
 def test_unfinished_tool_survives_terminal_turn(tmp_path):

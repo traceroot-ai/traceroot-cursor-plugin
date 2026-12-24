@@ -19,7 +19,7 @@ DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
-POLICY = "4:content-16KiB:metadata-secret-redaction:24h"
+POLICY = "5:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -32,8 +32,9 @@ EVENTS = {
 }
 TOOL_EVENTS = {"preToolUse", "postToolUse", "postToolUseFailure"}
 SECRET = re.compile(
-    r"(?i)(bearer\s+[^\s\"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"
-    r"(?:api[_-]?key|password|token)[\"']?\s*[:=]\s*[\"']?[^\s\"',;}]+)"
+    r"""(?i)(bearer\s+[^\s"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"""
+    r"""(?:api[_-]?key|password|token)[\\"']*\s*[:=]\s*"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\\"']*[^\s\\"',;}]+))"""
 )
 SECRET_FIELD = re.compile(r"(?i)^(?:api[_-]?key|password|token|authorization|secret)$")
 TABLES = {
@@ -117,12 +118,8 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def read_config(home: Path) -> dict[str, Any] | None:
+def parse_config(config: Any) -> dict[str, Any] | None:
     try:
-        path = home / "config.json"
-        if path.is_symlink() or path.stat().st_mode & 0o077:
-            return None
-        config = json.loads(path.read_text())
         if not isinstance(config, dict) or config.get("enabled") is not True:
             return None
         key = config["key"]
@@ -160,6 +157,16 @@ def read_config(home: Path) -> dict[str, Any] | None:
         binding = json.dumps([endpoint, digest(key), content, POLICY], separators=(",", ":"))
         return {"key": key, "endpoint": endpoint, "content": content, "binding": binding}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def read_config(home: Path) -> dict[str, Any] | None:
+    try:
+        path = home / "config.json"
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            return None
+        return parse_config(json.loads(path.read_text()))
+    except (OSError, ValueError, TypeError):
         return None
 
 
@@ -267,6 +274,13 @@ def clean(value: Any, key: str) -> str:
         if isinstance(item, list):
             return [redact(content) for content in item]
         if isinstance(item, str):
+            item = item.replace(key, "[redacted]")
+            try:
+                decoded = json.loads(item)
+                if isinstance(decoded, (dict, list, str)):
+                    return json.dumps(redact(decoded), ensure_ascii=False, allow_nan=False)
+            except (ValueError, RecursionError):
+                pass
             return redact_text(item, key)
         return item
 
@@ -677,7 +691,7 @@ def record(home: Path, payload: dict[str, Any]) -> None:
             "error",
         ):
             seal(db, identity, session, config["binding"], events, payload["status"], now)
-        elif payload["hook_event_name"] == "sessionEnd":
+        elif payload["hook_event_name"] == "sessionEnd" and payload.get("final_status") != "generating":
             seal(db, identity, session, config["binding"], events, "interrupted", now)
         else:
             db.execute(

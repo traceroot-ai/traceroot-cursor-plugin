@@ -90,10 +90,18 @@ receivers/senders stopped. Other plugins were left untouched.
 
 ## Remaining gaps
 
-Individual model-step boundaries, generation-level errors, actual native late
-callbacks, tab/session closure, live 24-hour inactivity recovery, hosted ingest
+On the named Mac build, individual model-step boundaries, generation-level errors,
+actual native late callbacks, tab/session closure, live 24-hour inactivity recovery, hosted ingest
 and downstream replay effects remain unverified. Restart alone does not seal a
 still-active generation. This remains a limited desktop preview.
+
+Session closure and turn completion are distinct. A `sessionEnd` callback with
+`final_status` set to `generating` does not finalize the turn; later tool results,
+assistant responses and `stop` callbacks can still arrive. An open turn without
+a later terminal event remains subject to the documented inactivity recovery.
+
+Failed tools retain their error status and supplied message in metadata. The
+error panel may show an unknown type when no exception event is available.
 
 ## Component checks
 
