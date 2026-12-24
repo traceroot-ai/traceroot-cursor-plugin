@@ -293,6 +293,35 @@ def test_quoted_plain_text_credentials_are_fully_redacted(value):
     )
 
 
+@pytest.mark.parametrize("field", ["access_token", "x-api-key", "DB_PASSWORD", "client_secret"])
+@pytest.mark.parametrize("encoded", [False, True])
+def test_json_compound_credential_fields_preserve_text_redaction_coverage(field, encoded):
+    value = {field: "synthetic-compound-credential", "token_count": 12, "safe": "hello"}
+    cleaned = json.loads(adapter.clean(json.dumps(value) if encoded else value, "test-only"))
+    if encoded:
+        cleaned = json.loads(cleaned)
+    assert cleaned[field] == "[redacted]"
+    assert cleaned["token_count"] == 12
+    assert cleaned["safe"] == "hello"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r'body="{\"password\": \"synthetic two words88\"}"',
+        r"{\"password\": \"synthetic two words88",
+        '{"password": "synthetic two words88',
+    ],
+)
+def test_malformed_escaped_credential_values_do_not_leak_partial_words(text):
+    result = adapter.clean(json.dumps({"output": text, "safe": "visible"}), "test-only")
+    assert "synthetic" not in result
+    assert "two" not in result
+    assert "words88" not in result
+    assert "visible" in result
+    assert "[redacted]" in result
+
+
 @pytest.mark.parametrize("status", ["completed", "aborted", "error"])
 def test_closing_generating_chat_retains_later_terminal_observations(tmp_path, status):
     config(tmp_path)
@@ -336,10 +365,14 @@ def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path
     assert attrs["traceroot.desktop.inferred"] == "true"
 
 
-def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "old_policy",
+    ["4:content-16KiB:metadata-secret-redaction:24h", "5:content-16KiB:metadata-secret-redaction:24h"],
+)
+def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch, old_policy):
     config(tmp_path)
     current = adapter.POLICY
-    monkeypatch.setattr(adapter, "POLICY", "4:content-16KiB:metadata-secret-redaction:24h")
+    monkeypatch.setattr(adapter, "POLICY", old_policy)
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="old policy"))
     adapter.record(tmp_path, event("stop", status="completed"))
     with adapter.state(tmp_path) as db:

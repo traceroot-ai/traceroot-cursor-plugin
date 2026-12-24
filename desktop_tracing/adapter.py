@@ -19,7 +19,7 @@ DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
-POLICY = "5:content-16KiB:metadata-secret-redaction:24h"
+POLICY = "6:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -34,9 +34,11 @@ TOOL_EVENTS = {"preToolUse", "postToolUse", "postToolUseFailure"}
 SECRET = re.compile(
     r"""(?i)(bearer\s+[^\s"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"""
     r"""(?:api[_-]?key|password|token)[\\"']*\s*[:=]\s*"""
-    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\\"']*[^\s\\"',;}]+))"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
+    r"""\\"[^\s\\"',;}]*\\"|\\'[^\s\\"',;}]*\\'|"""
+    r"""\\+["'][^\r\n]*|["'][^\r\n]*|[^\s"',;}]+))"""
 )
-SECRET_FIELD = re.compile(r"(?i)^(?:api[_-]?key|password|token|authorization|secret)$")
+SECRET_FIELD = re.compile(r"(?i)(?:api[_-]?key|password|token|authorization|secret)$")
 TABLES = {
     "metadata": "name text primary key, value text",
     "turns": "id text primary key, session text, binding text, events text, updated real",
@@ -268,7 +270,7 @@ def clean(value: Any, key: str) -> str:
     def redact(item: Any) -> Any:
         if isinstance(item, dict):
             return {
-                redact(name): "[redacted]" if SECRET_FIELD.fullmatch(name) else redact(content)
+                redact(name): "[redacted]" if SECRET_FIELD.search(name) else redact(content)
                 for name, content in item.items()
             }
         if isinstance(item, list):
