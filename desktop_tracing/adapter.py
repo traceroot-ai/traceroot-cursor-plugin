@@ -19,7 +19,7 @@ DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
-POLICY = "8:content-16KiB:metadata-secret-redaction:24h"
+POLICY = "9:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -32,18 +32,18 @@ EVENTS = {
 }
 TOOL_EVENTS = {"preToolUse", "postToolUse", "postToolUseFailure"}
 SECRET_NAME = r"(?:api[_-]?key|password|token|authorization|secret)"
-SECRET_ASSIGNMENT = SECRET_NAME + r"""[\\"']*\s*[:=]\s*"""
+SECRET_ASSIGNMENT = SECRET_NAME + r"""[\\"']*\s*(?::=|=>|[:=])\s*"""
 SECRET = re.compile(
     r"""(?i)(bearer\s+[^\s"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"""
     + SECRET_ASSIGNMENT
-    + r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
-    r"""(?:Basic|Bearer)\s+[^\s"',;}]+|"""
+    + r"""(?:[bu]?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
     r"""\\"[^\s\\"',;}]*\\"|\\'[^\s\\"',;}]*\\'|"""
-    r"""\\+["'][^\r\n]*|["'][^\r\n]*|[^\s"',;}]+))"""
+    r"""\\+["'][^\r\n]*|["'][^\r\n]*)|"""
+    r"""(?:Basic|Bearer|Token)\s+[^\s"',;}]+|[^\s"',;}]+))"""
 )
 SECRET_FIELD = re.compile("(?i)" + SECRET_NAME + "$")
-# The scalar marker produced by key replacement is not a JSON array.
-SECRET_CONTAINER = re.compile("(?i)" + SECRET_ASSIGNMENT + r"(?=\{|\[(?!redacted\]))")
+# Closed bracketed words, including redaction markers, are scalar text.
+SECRET_CONTAINER = re.compile("(?i)" + SECRET_ASSIGNMENT + r"(?=\{|\[(?![a-z_][a-z0-9_-]*\]))")
 TABLES = {
     "metadata": "name text primary key, value text",
     "turns": "id text primary key, session text, binding text, events text, updated real",

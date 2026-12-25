@@ -386,6 +386,9 @@ def test_authorization_assignment_redacts_scheme_and_value(scheme):
         ("tool_output", "api_key: test-only\nSAFE_KEEP_AFTER"),
         ("tool_output", "password: [redacted]\nSAFE_KEEP_AFTER"),
         ("tool_output", "password: [REDACTED]\nSAFE_KEEP_AFTER"),
+        ("tool_output", "password: [FILTERED]\nSAFE_KEEP_AFTER"),
+        ("tool_output", "password: [hidden]\nSAFE_KEEP_AFTER"),
+        ("tool_output", "password: [opaque-marker-42]\nSAFE_KEEP_AFTER"),
     ],
 )
 def test_redacted_scalar_preserves_safe_content_before_persistence(tmp_path, field, value):
@@ -418,6 +421,35 @@ def test_actual_array_containing_redaction_marker_still_redacts_all_values():
     result = adapter.clean(text, "test-only")
     assert "synthetic-marker-neighbour" not in result
     assert "hello" in result and "[redacted]" in result
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"password"=>"synthetic-quoted-value"}\nhello',
+        "'password' => 'synthetic-quoted-value'\nhello",
+        'password := "synthetic-quoted-value"\nhello',
+        "{'password': b'synthetic-quoted-value'}\nhello",
+        "{'password': u'synthetic-quoted-value'}\nhello",
+        "Authorization: token synthetic-quoted-value\nhello",
+    ],
+)
+def test_quoted_language_credentials_are_redacted_before_persistence(tmp_path, text):
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="work"))
+    adapter.record(tmp_path, event("preToolUse", tool_use_id="tool", tool_name="Shell"))
+    adapter.record(
+        tmp_path,
+        event("postToolUse", tool_use_id="tool", tool_output=json.dumps({"output": text}), duration=1),
+    )
+    with adapter.state(tmp_path) as db:
+        opened = db.execute("select events from turns").fetchone()[0].encode()
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        payload = db.execute("select payload from batches").fetchone()[0]
+    for content in (opened, payload):
+        assert b"synthetic-quoted-value" not in content
+        assert b"hello" in content and b"[redacted]" in content
 
 
 @pytest.mark.parametrize("status", ["completed", "aborted", "error"])
@@ -470,6 +502,7 @@ def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path
         "5:content-16KiB:metadata-secret-redaction:24h",
         "6:content-16KiB:metadata-secret-redaction:24h",
         "7:content-16KiB:metadata-secret-redaction:24h",
+        "8:content-16KiB:metadata-secret-redaction:24h",
     ],
 )
 def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch, old_policy):
