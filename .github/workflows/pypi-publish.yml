@@ -1,0 +1,65 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: 0.11.25
+          python-version: 3.11.14
+      - name: Install locked runtime and check tools
+        run: |
+          uv sync --locked
+          uv pip install pytest==8.4.2 ruff==0.14.8 mypy==1.19.0 twine==6.2.0
+      - name: Verify release tag, source and tests
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          uv run --no-sync python scripts/release.py check --tag "$TAG"
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+          uv run --no-sync mypy desktop_tracing
+          uv run --no-sync pytest -q
+      - name: Build and validate exact artifacts
+        run: |
+          uv build --no-sources
+          uv run --no-sync python scripts/release.py check --artifacts dist
+          uv run --no-sync twine check dist/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: python-distributions
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: python-distributions
+          path: dist
+      - name: Publish tested distributions
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          packages-dir: dist/

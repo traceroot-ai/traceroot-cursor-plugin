@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: 0.11.25
+          python-version: 3.11.14
+      - name: Install locked runtime and check tools
+        run: |
+          uv sync --locked
+          uv pip install pytest==8.4.2 ruff==0.14.8 mypy==1.19.0 twine==6.2.0
+      - name: Verify versions and source
+        run: |
+          uv run --no-sync python scripts/release.py check
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+          uv run --no-sync mypy desktop_tracing
+          uv run --no-sync pytest -q
+      - name: Build and validate distributions
+        run: |
+          uv build --no-sources
+          uv run --no-sync python scripts/release.py check --artifacts dist
+          uv run --no-sync twine check dist/*
