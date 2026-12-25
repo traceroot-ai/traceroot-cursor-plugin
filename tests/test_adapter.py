@@ -378,6 +378,48 @@ def test_authorization_assignment_redacts_scheme_and_value(scheme):
     assert result == "[redacted] hello"
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("tool_output", "TRACEROOT_API_KEY=test-only\nSAFE_KEEP_AFTER\nPORT=3000"),
+        ("tool_input", {"command": "TRACEROOT_API_KEY=test-only python app.py SAFE_KEEP_AFTER"}),
+        ("tool_output", "api_key: test-only\nSAFE_KEEP_AFTER"),
+        ("tool_output", "password: [redacted]\nSAFE_KEEP_AFTER"),
+        ("tool_output", "password: [REDACTED]\nSAFE_KEEP_AFTER"),
+    ],
+)
+def test_redacted_scalar_preserves_safe_content_before_persistence(tmp_path, field, value):
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="work"))
+    adapter.record(
+        tmp_path,
+        event(
+            "preToolUse",
+            tool_use_id="tool",
+            tool_name="Shell",
+            tool_input=value if field == "tool_input" else {},
+        ),
+    )
+    output = json.dumps({"output": value}) if field == "tool_output" else "done"
+    adapter.record(tmp_path, event("postToolUse", tool_use_id="tool", tool_output=output, duration=1))
+    with adapter.state(tmp_path) as db:
+        opened = db.execute("select events from turns").fetchone()[0].encode()
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        payload = db.execute("select payload from batches").fetchone()[0]
+    for content in (opened, payload):
+        assert b"test-only" not in content
+        assert b"SAFE_KEEP_AFTER" in content
+        assert b"[redacted]" in content
+
+
+def test_actual_array_containing_redaction_marker_still_redacts_all_values():
+    text = 'password=["[redacted]", "synthetic-marker-neighbour"]\nhello'
+    result = adapter.clean(text, "test-only")
+    assert "synthetic-marker-neighbour" not in result
+    assert "hello" in result and "[redacted]" in result
+
+
 @pytest.mark.parametrize("status", ["completed", "aborted", "error"])
 def test_closing_generating_chat_retains_later_terminal_observations(tmp_path, status):
     config(tmp_path)
@@ -427,6 +469,7 @@ def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path
         "4:content-16KiB:metadata-secret-redaction:24h",
         "5:content-16KiB:metadata-secret-redaction:24h",
         "6:content-16KiB:metadata-secret-redaction:24h",
+        "7:content-16KiB:metadata-secret-redaction:24h",
     ],
 )
 def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch, old_policy):

@@ -19,7 +19,7 @@ DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
-POLICY = "7:content-16KiB:metadata-secret-redaction:24h"
+POLICY = "8:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -42,7 +42,8 @@ SECRET = re.compile(
     r"""\\+["'][^\r\n]*|["'][^\r\n]*|[^\s"',;}]+))"""
 )
 SECRET_FIELD = re.compile("(?i)" + SECRET_NAME + "$")
-SECRET_CONTAINER = re.compile("(?i)" + SECRET_ASSIGNMENT + r"(?=[{\[])")
+# The scalar marker produced by key replacement is not a JSON array.
+SECRET_CONTAINER = re.compile("(?i)" + SECRET_ASSIGNMENT + r"(?=\{|\[(?!redacted\]))")
 TABLES = {
     "metadata": "name text primary key, value text",
     "turns": "id text primary key, session text, binding text, events text, updated real",
