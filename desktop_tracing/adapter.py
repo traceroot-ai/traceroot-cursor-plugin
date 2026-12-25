@@ -19,7 +19,7 @@ DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
-POLICY = "9:content-16KiB:metadata-secret-redaction:24h"
+POLICY = "10:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -32,18 +32,45 @@ EVENTS = {
 }
 TOOL_EVENTS = {"preToolUse", "postToolUse", "postToolUseFailure"}
 SECRET_NAME = r"(?:api[_-]?key|password|token|authorization|secret)"
-SECRET_ASSIGNMENT = SECRET_NAME + r"""[\\"']*\s*(?::=|=>|[:=])\s*"""
+ASSIGNMENT = r"""[\\"']*\s*(?::=|=>|[:=])\s*"""
+SECRET_ASSIGNMENT = SECRET_NAME + ASSIGNMENT
+QUOTED = (
+    r"""[bu]?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
+    r"""\\"[^\s\\"',;}]*\\"|\\'[^\s\\"',;}]*\\'|"""
+    r"""\\+["'][^\r\n]*|["'][^\r\n]*)"""
+)
+BARE = r"""[^\s"',;}]+"""
+AUTH_PARAMETER = r"[a-z_][a-z0-9_.-]*" + ASSIGNMENT
+AUTH_VALUE = (
+    r"(?:(?:Basic|Bearer|Token)\s+(?:" + AUTH_PARAMETER + r")?)+"
+    r"(?:" + QUOTED + "|" + BARE + ")"
+    r"(?:[ \t]*,[ \t]*" + AUTH_PARAMETER + "(?:" + QUOTED + "|" + BARE + "))*"
+)
+SCHEME_VALUE = r"(?:Basic|Bearer)\s+(?![a-z0-9_.-]*" + SECRET_ASSIGNMENT + ")" + BARE
 SECRET = re.compile(
     r"""(?i)(bearer\s+[^\s"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"""
+    + "authorization"
+    + ASSIGNMENT
+    + AUTH_VALUE
+    + "|"
     + SECRET_ASSIGNMENT
-    + r"""(?:[bu]?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
-    r"""\\"[^\s\\"',;}]*\\"|\\'[^\s\\"',;}]*\\'|"""
-    r"""\\+["'][^\r\n]*|["'][^\r\n]*)|"""
-    r"""(?:Basic|Bearer|Token)\s+[^\s"',;}]+|[^\s"',;}]+))"""
+    + "(?:"
+    + QUOTED
+    + "|"
+    + SCHEME_VALUE
+    + "|"
+    + BARE
+    + "))"
 )
 SECRET_FIELD = re.compile("(?i)" + SECRET_NAME + "$")
-# Closed bracketed words, including redaction markers, are scalar text.
-SECRET_CONTAINER = re.compile("(?i)" + SECRET_ASSIGNMENT + r"(?=\{|\[(?![a-z_][a-z0-9_-]*\]))")
+# A marker followed by an expression is not a finished scalar value.
+SCALAR_MARKER = (
+    r"\[[a-z_][a-z0-9_-]*\]"
+    r"(?=[ \t]*(?:$|[\r\n,;}])|[ \t]+"
+    r"(?!(?:and|or|if|else|in|is|not|for)\b|[a-z]*[\"'])[a-z0-9_])"
+)
+SECRET_CONTAINER = re.compile("(?i)" + SECRET_ASSIGNMENT + r"(?=[{\[])(?!" + SCALAR_MARKER + ")")
+REDACTION_MARKER = re.compile(r"(?i)\[(?:redacted|filtered|hidden|removed|masked)\]")
 TABLES = {
     "metadata": "name text primary key, value text",
     "turns": "id text primary key, session text, binding text, events text, updated real",
@@ -269,13 +296,16 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
 
 def redact_text(value: str, key: str) -> str:
     value = value.replace(key, "[redacted]")
+    # Decode only to locate container ends. Equal-length padding keeps source
+    # offsets intact when key replacement introduced an unquoted marker.
+    parse_view = REDACTION_MARKER.sub(lambda match: "0".ljust(len(match[0])), value)
     pieces: list[str] = []
     position = 0
     for match in SECRET_CONTAINER.finditer(value):
         if match.start() < position:
             continue
         try:
-            _, end = json.JSONDecoder().raw_decode(value, match.end())
+            _, end = json.JSONDecoder().raw_decode(parse_view, match.end())
         except (ValueError, RecursionError):
             # A truncated credential container has no safe closing boundary.
             end = len(value)

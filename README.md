@@ -136,6 +136,7 @@ still contain sensitive information; use `--metadata-only` to omit content.
 JSON-encoded content is decoded recursively for redaction and its formatting
 may be normalized. Unparseable quoted credential values may mask the rest of
 their line; an unparseable credential container may mask the rest of its text.
+Credential-like arrow-function parameters can also mask the remaining source output.
 A redaction-policy update discards incompatible queued
 content instead of rewriting or sending it under the new policy.
 Raw thoughts, transcripts, email and workspace paths are not separately captured.

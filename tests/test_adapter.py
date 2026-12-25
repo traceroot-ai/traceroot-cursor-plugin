@@ -452,6 +452,70 @@ def test_quoted_language_credentials_are_redacted_before_persistence(tmp_path, t
         assert b"hello" in content and b"[redacted]" in content
 
 
+def captured_tool_content(home, text):
+    config(home)
+    adapter.record(home, event("beforeSubmitPrompt", prompt="work"))
+    adapter.record(home, event("preToolUse", tool_use_id="tool", tool_name="Shell"))
+    adapter.record(
+        home,
+        event("postToolUse", tool_use_id="tool", tool_output=json.dumps({"output": text}), duration=1),
+    )
+    with adapter.state(home) as db:
+        opened = db.execute("select events from turns").fetchone()[0].encode()
+    adapter.record(home, event("stop", status="completed"))
+    with adapter.state(home) as db:
+        payload = db.execute("select payload from batches").fetchone()[0]
+    return opened, payload
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Authorization: Token token="synthetic-boundary-secret"',
+        'Authorization: Token token="synthetic-boundary-secret", nonce="synthetic-second"',
+        'Authorization: Token api_key="synthetic-boundary-secret"',
+        'token = token\npassword = "synthetic-boundary-secret"',
+        'self.token = token\n    self.password = "synthetic-boundary-secret"',
+        'authorization: token\npassword: "synthetic-boundary-secret"',
+        "secret: token\napi_key: 'synthetic-boundary-secret'",
+        'AUTH_TOKEN=token\nDB_PASSWORD="synthetic-boundary-secret"',
+        'token: token\nclient_secret: "synthetic-boundary-secret two synthetic-second"',
+        "token = Token",
+    ],
+)
+def test_auth_parameters_and_next_line_credentials_do_not_escape_redaction(tmp_path, text):
+    for content in captured_tool_content(tmp_path, text + "\nSAFE_KEEP_AFTER"):
+        assert b"synthetic-" not in content
+        assert b"SAFE_KEEP_AFTER" in content
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'password: [main] "synthetic-boundary-secret"',
+        'password=[main]["synthetic-boundary-secret"]',
+        'password = [prefix] + ["synthetic-boundary-secret"]',
+        'password: [str] = "synthetic-boundary-secret"',
+        'password=[prefix] or "synthetic-boundary-secret"',
+    ],
+)
+def test_marker_expression_continuations_remain_conservatively_redacted(tmp_path, text):
+    for content in captured_tool_content(tmp_path, "SAFE_KEEP_BEFORE " + text):
+        assert b"synthetic-boundary-secret" not in content
+        assert b"SAFE_KEEP_BEFORE" in content
+
+
+@pytest.mark.parametrize(
+    "prefix", ["API_KEY=", "api_key: ", "api_key => ", "api_key := ", '"api_key": ', "'api_key' => "]
+)
+@pytest.mark.parametrize("depth", [1, 2])
+def test_bracket_wrapped_configured_key_keeps_following_safe_content(tmp_path, prefix, depth):
+    text = prefix + "[" * depth + "test-only" + "]" * depth + "\nSAFE_KEEP_AFTER"
+    for content in captured_tool_content(tmp_path, text):
+        assert b"test-only" not in content
+        assert b"SAFE_KEEP_AFTER" in content
+
+
 @pytest.mark.parametrize("status", ["completed", "aborted", "error"])
 def test_closing_generating_chat_retains_later_terminal_observations(tmp_path, status):
     config(tmp_path)
@@ -503,6 +567,7 @@ def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path
         "6:content-16KiB:metadata-secret-redaction:24h",
         "7:content-16KiB:metadata-secret-redaction:24h",
         "8:content-16KiB:metadata-secret-redaction:24h",
+        "9:content-16KiB:metadata-secret-redaction:24h",
     ],
 )
 def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch, old_policy):
