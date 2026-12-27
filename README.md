@@ -19,7 +19,7 @@ uv downloads it automatically when needed. The Python package provides the
 `traceroot-cursor` CLI.
 
 ```sh
-uv tool install --python 3.11.14 traceroot-desktop
+uv tool install --python 3.11.14 traceroot-cursor
 traceroot-cursor install
 ```
 
@@ -45,7 +45,7 @@ runtime. Keep capture off while updating the environment, then run `install`
 with the new runtime to refresh owned hook entries, and only then enable.
 Use the same `install`/`uninstall` commands with either route. Disable capture
 and uninstall owned hooks before removing the plugin from Cursor, then remove
-the Python tool with `uv tool uninstall traceroot-desktop`. See
+the Python tool with `uv tool uninstall traceroot-cursor`. See
 [distribution](docs/distribution.md) for the complete sequence.
 Install refuses enabled capture. Disable, install, uninstall and enable from
 off wait up to ten seconds for an existing sender to exit. If that wait times

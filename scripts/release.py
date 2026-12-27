@@ -35,8 +35,8 @@ def bump(root: Path, target: str) -> None:
         raise ValueError("New version must increase")
     replacements = {}
     for name, prefix in [
-        ("pyproject.toml", '[project]\nname = "traceroot-desktop"\n'),
-        ("uv.lock", '[[package]]\nname = "traceroot-desktop"\n'),
+        ("pyproject.toml", '[project]\nname = "traceroot-cursor"\n'),
+        ("uv.lock", '[[package]]\nname = "traceroot-cursor"\n'),
     ]:
         path = root / name
         old = path.read_text()
@@ -56,7 +56,7 @@ def bump(root: Path, target: str) -> None:
 
 
 def artifacts(root: Path, directory: Path, value: str) -> None:
-    stem = "traceroot_desktop-" + value
+    stem = "traceroot_cursor-" + value
     files = {p.name for p in directory.iterdir() if not p.name.startswith(".")}
     if files != {stem + "-py3-none-any.whl", stem + ".tar.gz"}:
         raise ValueError("Expected exactly one wheel and one source archive")
@@ -81,7 +81,7 @@ def artifacts(root: Path, directory: Path, value: str) -> None:
             if archive.read(name) != (root / name).read_bytes():
                 raise ValueError("Stale wheel source: " + name)
         metadata = BytesParser().parsebytes(archive.read(info + "METADATA"))
-        if metadata["Name"] != "traceroot-desktop" or metadata["Version"] != value:
+        if metadata["Name"] != "traceroot-cursor" or metadata["Version"] != value:
             raise ValueError("Wheel metadata does not match release")
         if b"traceroot-cursor = desktop_tracing.cli:main" not in archive.read(info + "entry_points.txt"):
             raise ValueError("CLI entry point missing")
@@ -115,7 +115,7 @@ def artifacts(root: Path, directory: Path, value: str) -> None:
                 )
                 or name
                 in {
-                    "traceroot_desktop.egg-info/" + item
+                    "traceroot_cursor.egg-info/" + item
                     for item in [
                         "PKG-INFO",
                         "SOURCES.txt",

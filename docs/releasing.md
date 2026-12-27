@@ -53,7 +53,7 @@ The `publish` job uses PyPI Trusted Publishing through GitHub OIDC, with
 `id-token: write` limited to that job. It has no stored registry token. Before
 the first release, a maintainer must:
 
-1. Verify ownership/availability of the `traceroot-desktop` project on PyPI.
+1. Verify ownership/availability of the `traceroot-cursor` project on PyPI.
 2. Configure its trusted publisher for GitHub owner `traceroot-ai`, repository
    `traceroot-cursor-plugin`, workflow `publish.yml`, environment `pypi`.
 3. Configure the GitHub `pypi` environment's required reviewers and allowed
@@ -69,7 +69,7 @@ values listed above. Verify these account settings directly before publishing.
 Once a version is available on PyPI, users can install it directly:
 
 ```sh
-uv tool install --python 3.11.14 traceroot-desktop==0.1.0
+uv tool install --python 3.11.14 traceroot-cursor==0.1.0
 ```
 
 Validate registry metadata/provenance and a clean install after publication.

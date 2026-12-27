@@ -19,10 +19,8 @@ SPEC.loader.exec_module(release)
 @pytest.fixture
 def project(tmp_path):
     (tmp_path / ".cursor-plugin").mkdir()
-    (tmp_path / "pyproject.toml").write_text(
-        '[project]\nname = "traceroot-desktop"\nversion = "0.1.0"\n'
-    )
-    (tmp_path / "uv.lock").write_text('[[package]]\nname = "traceroot-desktop"\nversion = "0.1.0"\n')
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "traceroot-cursor"\nversion = "0.1.0"\n')
+    (tmp_path / "uv.lock").write_text('[[package]]\nname = "traceroot-cursor"\nversion = "0.1.0"\n')
     (tmp_path / ".cursor-plugin/plugin.json").write_text('{"version": "0.1.0"}\n')
     return tmp_path
 
@@ -86,7 +84,7 @@ def distributions(project):
         path.write_text("synthetic fixture\n")
     directory = project / "dist"
     directory.mkdir()
-    stem = "traceroot_desktop-0.1.0"
+    stem = "traceroot_cursor-0.1.0"
     info = stem + ".dist-info/"
     wheel = directory / (stem + "-py3-none-any.whl")
     with zipfile.ZipFile(wheel, "w") as archive:
@@ -95,7 +93,7 @@ def distributions(project):
         )
         for name in ["licenses/LICENSE", "WHEEL", "top_level.txt", "RECORD"]:
             archive.writestr(info + name, "synthetic fixture\n")
-        archive.writestr(info + "METADATA", "Name: traceroot-desktop\nVersion: 0.1.0\n")
+        archive.writestr(info + "METADATA", "Name: traceroot-cursor\nVersion: 0.1.0\n")
         archive.writestr(
             info + "entry_points.txt", "[console_scripts]\ntraceroot-cursor = desktop_tracing.cli:main\n"
         )
@@ -105,14 +103,14 @@ def distributions(project):
         for p in project.rglob("*")
         if p.is_file() and not p.is_relative_to(directory)
     }
-    files["traceroot_desktop.egg-info/PKG-INFO"] = b"Name: traceroot-desktop\nVersion: 0.1.0\n"
+    files["traceroot_cursor.egg-info/PKG-INFO"] = b"Name: traceroot-cursor\nVersion: 0.1.0\n"
     return project, directory, wheel, sdist, files
 
 
 def write_source_archive(path, files):
     with tarfile.open(path, "w:gz") as archive:
         for name, data in files.items():
-            info = tarfile.TarInfo("traceroot_desktop-0.1.0/" + name)
+            info = tarfile.TarInfo("traceroot_cursor-0.1.0/" + name)
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
 
@@ -123,7 +121,7 @@ def test_standard_setuptools_metadata_is_accepted(distributions):
     release.artifacts(project, directory, "0.1.0")
 
 
-@pytest.mark.parametrize("extra", [".env", "traceroot_desktop.egg-info/private.txt", "../escape.py"])
+@pytest.mark.parametrize("extra", [".env", "traceroot_cursor.egg-info/private.txt", "../escape.py"])
 def test_source_archive_rejects_unexpected_files(distributions, extra):
     project, directory, _, sdist, files = distributions
     files[extra] = b"synthetic fixture"

@@ -1,5 +1,5 @@
 [project]
-name = "traceroot-desktop"
+name = "traceroot-cursor"
 version = "0.1.0"
 description = "Opt-in local Cursor desktop agent tracing for traceroot"
 readme = "README.md"

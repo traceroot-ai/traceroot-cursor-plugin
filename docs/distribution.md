@@ -13,7 +13,7 @@ published on PyPI; a Marketplace listing is a separate step and has not occurred
 Outside an agent turn:
 
 ```sh
-uv tool install --python 3.11.14 traceroot-desktop
+uv tool install --python 3.11.14 traceroot-cursor
 traceroot-cursor install
 ```
 
@@ -79,7 +79,7 @@ Stop active agents and disable with the old runtime before replacing files:
 
 ```sh
 traceroot-cursor disable
-uv tool install --upgrade --python 3.11.14 traceroot-desktop
+uv tool install --upgrade --python 3.11.14 traceroot-cursor
 traceroot-cursor install
 traceroot-cursor enable --endpoint https://app.traceroot.ai
 ```
@@ -106,7 +106,7 @@ traceroot-cursor uninstall
 ```
 
 Then remove the plugin through Cursor, or remove only your owned local plugin
-directory, and run `uv tool uninstall traceroot-desktop`. The CLI removes owned
+directory, and run `uv tool uninstall traceroot-cursor`. The CLI removes owned
 user hooks, runtime registration and configuration, drains the sender and purges
 open/queued content. It retains the documented backup and bounded content-free
 state. Unrelated settings are preserved semantically; formatting/permissions may
