@@ -961,9 +961,7 @@ def test_null_batch_identity_is_removed_and_next_batch_can_progress(tmp_path, mo
             (None, adapter.read_config(tmp_path)["binding"], None, "bad", time.time(), 0, 0),
         )
     sends = []
-    monkeypatch.setattr(
-        "desktop_tracing.cli.deliver", lambda *args: (sends.append(args[2]) or (200, ""))
-    )
+    monkeypatch.setattr("desktop_tracing.cli.deliver", lambda *args: sends.append(args[2]) or (200, ""))
     send_once(tmp_path)
     send_once(tmp_path)
     with adapter.state(tmp_path) as db:

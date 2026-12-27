@@ -17,11 +17,11 @@ jobs:
       - name: Ruff lint
         uses: astral-sh/ruff-action@4919ec5cf1f49eff0871dbcea0da843445b837e6 # v3.6
         with:
-          version: "0.14.8"
+          version: "0.15.0"
           args: check
 
       - name: Ruff format check
         uses: astral-sh/ruff-action@4919ec5cf1f49eff0871dbcea0da843445b837e6 # v3.6
         with:
-          version: "0.14.8"
+          version: "0.15.0"
           args: format --check

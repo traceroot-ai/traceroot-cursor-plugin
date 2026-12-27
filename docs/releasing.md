@@ -23,7 +23,7 @@ Open a version-bump PR and review its diff, release notes and upgrade sequence.
 The three file replacements are not a filesystem transaction. If a write fails,
 inspect and restore the partial version edits from Git before retrying; the
 mandatory check rejects mixed versions.
-On pull requests and main, `lint.yml` runs Ruff, and `ci.yml` checks version
+On pull requests and main, `lint.yml` runs Ruff, and `build.yml` checks version
 agreement, mypy and component tests, then builds and validates the wheel/source
 archive on Linux and macOS.
 Each distribution is installed into a separate clean runtime outside the checkout.
