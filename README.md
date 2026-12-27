@@ -1,7 +1,7 @@
 # traceroot-cursor-plugin
 
 Opt-in observability for local Cursor desktop agents that sends per-turn traces
-to [TraceRoot](https://traceroot.ai) using version 1 JSON hooks.
+to [traceroot](https://traceroot.ai) using version 1 JSON hooks.
 
 Each observed terminal generation becomes a root span with correlated tool
 children, grouped by conversation session. Model identification is recorded on
@@ -65,14 +65,14 @@ adapter's locks and can race a final file replacement.
 ## Configuration
 
 In a disposable test account, enable tracing with a dedicated project ingest
-key from [TraceRoot](https://app.traceroot.ai):
+key from [traceroot](https://app.traceroot.ai):
 
 ```sh
 traceroot-cursor enable --endpoint https://app.traceroot.ai
 ```
 
 Enter the key at the prompt. For a self-hosted deployment, set `--endpoint` to
-your TraceRoot base URL. To omit content, add `--metadata-only` when enabling.
+your traceroot base URL. To omit content, add `--metadata-only` when enabling.
 See [Privacy](#privacy) before enabling capture.
 
 The private configuration and durable queue are stored in

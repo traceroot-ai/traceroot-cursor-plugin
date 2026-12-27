@@ -16,7 +16,7 @@ unverified. This is a limited desktop preview.
 ## Demonstrated behavior
 
 Native validation of adapter implementation `c8643e6` used Grok Build 3.34.14,
-gated user hooks, synthetic prompts in a disposable workspace and a seeded local TraceRoot
+gated user hooks, synthetic prompts in a disposable workspace and a seeded local traceroot
 project. Nine marked generations, including one with capture disabled, produced
 eight AGENT roots and thirteen TOOL children across two sessions. Immutable
 protobuf, full API responses and Chrome agreed. All thirteen tools disclosed
@@ -47,7 +47,7 @@ user-hook and backup bytes and modes. This does not establish a native update
 across different runtime binaries with an old worker still loaded.
 
 A later run of `5845433` used Grok Build 3.34.23 on Linux x64 with the installed
-wheel and source archive, eight synthetic prompts and a seeded local TraceRoot
+wheel and source archive, eight synthetic prompts and a seeded local traceroot
 project. Capture OFF, two turns in one chat, a failed then recovered Shell,
 closing the chat tab while a command ran, metadata-only capture, stopping a
 running command, an outage with identical-byte recovery, and install/disable/
@@ -90,7 +90,7 @@ capture or hosted Marketplace behavior.
 With the CLI user-hook compatibility path, one marked native turn admitted seven
 callbacks and produced one immutable batch with an AGENT root, inferred Read and
 Shell children and root model identification. Delivery was to an owned synthetic
-loopback receiver, not TraceRoot ingestion. All seven callbacks returned zero;
+loopback receiver, not traceroot ingestion. All seven callbacks returned zero;
 their candidate-subprocess median was 54.883 ms and p95/max 91.968 ms. This small
 smoke excludes the gate/host and does not replace the two failed 24-call samples.
 Native duplicate suppression across ordinary plugin/user-hook commands was not

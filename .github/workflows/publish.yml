@@ -1,4 +1,4 @@
-name: Publish to PyPI
+name: Publish Python Package
 
 on:
   release:
@@ -15,22 +15,22 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Verify tagged commit is merged into main
         run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
         with:
           version: 0.11.25
           python-version: 3.11.14
-      - name: Install locked runtime and check tools
+      - name: Install dependencies
         run: |
           uv sync --locked
           uv pip install pytest==8.4.2 ruff==0.14.8 mypy==1.19.0 twine==6.2.0
-      - name: Verify release tag, source and tests
+      - name: Verify release tag matches package version, lint, typecheck and test
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
@@ -46,7 +46,7 @@ jobs:
           uv run --no-sync twine check dist/*
       - name: Verify clean distribution installs
         run: uv run --no-sync python scripts/check_install.py dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: python-distributions
           path: dist/*
@@ -55,16 +55,18 @@ jobs:
   publish:
     needs: test
     runs-on: ubuntu-latest
-    environment: pypi
+    environment:
+      name: pypi
+      url: https://pypi.org/p/traceroot-desktop/
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: python-distributions
           path: dist
       - name: Publish tested distributions
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/

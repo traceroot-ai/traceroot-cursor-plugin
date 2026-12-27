@@ -23,8 +23,9 @@ Open a version-bump PR and review its diff, release notes and upgrade sequence.
 The three file replacements are not a filesystem transaction. If a write fails,
 inspect and restore the partial version edits from Git before retrying; the
 mandatory check rejects mixed versions.
-CI on pull requests and main checks version agreement, Ruff, mypy and component
-tests, then builds and validates the wheel/source archive on Linux and macOS.
+On pull requests and main, `lint.yml` runs Ruff, and `ci.yml` checks version
+agreement, mypy and component tests, then builds and validates the wheel/source
+archive on Linux and macOS.
 Each distribution is installed into a separate clean runtime outside the checkout.
 The installed CLI is checked for disabled capture, repeated installation without
 duplicate hooks, permission-hook replies and preservation of unrelated settings
@@ -38,7 +39,7 @@ branch or guess the target from a moving branch name.
 
 ## Release workflow
 
-`.github/workflows/pypi-publish.yml` runs on `release: published`. Its first job
+`.github/workflows/publish.yml` runs on `release: published`. Its first job
 checks out the release tag, validates its version, installs the locked runtime,
 runs checks/tests and builds both distributions. It rejects a tagged commit that
 is not an ancestor of `main`, including an unmerged feature-branch release.
@@ -54,7 +55,7 @@ the first release, a maintainer must:
 
 1. Verify ownership/availability of the `traceroot-desktop` project on PyPI.
 2. Configure its trusted publisher for GitHub owner `traceroot-ai`, repository
-   `traceroot-cursor-plugin`, workflow `pypi-publish.yml`, environment `pypi`.
+   `traceroot-cursor-plugin`, workflow `publish.yml`, environment `pypi`.
 3. Configure the GitHub `pypi` environment's required reviewers and allowed
    release tags. Declaring the environment in YAML does not configure approval
    rules or prove that the publisher/account exists.

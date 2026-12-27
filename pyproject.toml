@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Opt-in local Cursor desktop agent tracing for traceroot"
 readme = "README.md"
 license = { text = "Apache-2.0" }
+authors = [{ name = "traceroot Team" }]
 requires-python = ">=3.11,<3.12"
 dependencies = ["opentelemetry-proto==1.39.1", "protobuf==6.33.6"]
 
