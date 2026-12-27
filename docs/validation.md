@@ -8,10 +8,36 @@ Validated with synthetic prompts in the Agents Window on Grok Build 3.34.14
 (`7150af14776f93fecc5aa6e07b0ad37930f6e920`), macOS 27.0 (26A428), arm64,
 and Python 3.11.14. This host supplies the conversation ID as the tool generation
 ID; tool children use the inferred prompt-window association described in
-[Sending and retries](../README.md#sending-and-retries).
+[Tool association](#tool-association).
 The earlier implementation lost tool children on 3.34.8. The corrected adapter
 has not been rerun on that build. The IDE entry point and other builds remain
 unverified. This is a limited desktop preview.
+
+## Tool association
+
+A tool call joins the turn whose generation ID it carries. When a tool hook
+supplies the conversation ID as its generation ID, an observed tool start may
+instead join the conversation's sole open prompt in the same workspace context.
+Those children carry `traceroot.desktop.correlation` set to `prompt_window` and
+`traceroot.desktop.correlation_inferred` set to `true`. This is a best-effort
+association, not an authoritative native turn ID. Unknown completions, ambiguous
+open turns and mismatched workspaces are dropped on that path.
+
+Tool ownership keeps known late callbacks out of a newer turn. It retains at most
+4096 hashed IDs for 24 hours from first acceptance, including after disable or
+uninstall; new tools are dropped at capacity rather than evicting live owners.
+Canonical generations may reuse an ID, but inferred ownership for that ID then
+becomes ambiguous. A first-seen late start can still resemble a current start,
+and callbacks after ownership expires are outside that protection window.
+
+Timing uses hook arrival clocks and includes dispatch overhead. Sealed turns are
+never changed by late results, so an unfinished tool can remain incomplete after
+its command finishes. The root model is the last model ID (or name) on a turn
+lifecycle hook; model fields on tool hooks do not affect it.
+
+An invalid SQLite database or unsupported schema is discarded under the state
+lock and rebuilt with a `database_reset` diagnostic; unrecoverable observations
+are lost. Malformed queued payloads are discarded.
 
 ## Demonstrated behavior
 
@@ -125,7 +151,7 @@ Component tests use synthetic events and a loopback HTTP receiver.
 
 ```sh
 uv sync --locked --python 3.11.14
-uv pip install --python .venv/bin/python pytest==8.4.2 ruff==0.14.8 mypy==1.19.0
+uv pip install --python .venv/bin/python pytest==8.4.2 ruff==0.15.0 mypy==1.19.0
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .

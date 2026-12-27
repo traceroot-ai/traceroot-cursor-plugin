@@ -89,7 +89,14 @@ refreshes both the user-hook command and plugin runtime registration while OFF.
 For a local plugin copy, replace its same owned files while capture is OFF too.
 A ten-second drain timeout requires leaving capture OFF and retrying after the
 old worker exits. Current-version CLI writers serialize; older CLI writers,
-in-flight old hooks and external edits remain outside that contract.
+in-flight old hooks and external edits remain outside that contract. An update
+that changes the masking rules discards queued content instead of sending it.
+
+Close other editors of the hooks file during install, update or uninstall.
+Conflict checks are optimistic; external writers do not use the adapter's locks
+and can race a final file replacement. Each successful hook update first saves
+the previous settings to `~/.cursor/hooks.json.traceroot-backup`; uninstall
+leaves that backup in place rather than restoring it.
 
 When changing between local and Marketplace plugin copies, disable first,
 remove the old plugin copy, install the new one and refresh the CLI installation

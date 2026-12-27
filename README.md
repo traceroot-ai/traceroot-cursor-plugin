@@ -1,150 +1,117 @@
 # traceroot-cursor-plugin
 
-Opt-in observability for local Cursor desktop agents that sends per-turn traces
-to [traceroot](https://traceroot.ai) using version 1 JSON hooks.
+[![PyPI version](https://img.shields.io/pypi/v/traceroot-cursor)](https://pypi.org/project/traceroot-cursor/)
 
-Each observed terminal generation becomes a root span with correlated tool
-children, grouped by conversation session. Model identification is recorded on
-the root; individual model-step boundaries remain unverified.
+Observability plugin for [Cursor](https://cursor.com) that sends per-turn traces to [traceroot](https://traceroot.ai).
 
-This is a limited desktop preview. Native validation covers Grok Build 3.34.14
-on macOS and 3.34.23 on Linux, and includes inferred tool association and a
-latency target missed on macOS. See
-[validation results and support limits](docs/validation.md) before use.
+Each turn of a local desktop agent becomes a trace in traceroot showing the prompt, tool calls, final answer and outcome, all grouped by conversation:
+
+```
+Desktop turn   AGENT  prompt, final answer, model, outcome
+├── Read       TOOL   one span per tool call: input, output, error
+└── Shell      TOOL
+```
+
+A failed tool call is marked as an error. A tool call with no observed completion is marked unfinished, with its end inferred from the last event of the turn.
+
+Not captured: individual model calls, token usage, cost, selected model parameters, raw thoughts and transcripts. Terminal and cloud agents are not supported.
+
+This is a limited desktop preview, tested with Grok Build 3.34.14 on macOS and 3.34.23 on Linux. On macOS it missed its latency target. See [validation results and support limits](docs/validation.md) before use.
+
+---
 
 ## Installation
 
-Install [uv](https://docs.astral.sh/uv/). The adapter requires Python 3.11;
-uv downloads it automatically when needed. The Python package provides the
-`traceroot-cursor` CLI.
+Install [traceroot-cursor](https://pypi.org/project/traceroot-cursor/) from PyPI with [uv](https://docs.astral.sh/uv/), then register its hooks with Cursor:
 
-```sh
+```bash
 uv tool install --python 3.11.14 traceroot-cursor
 traceroot-cursor install
 ```
 
-This registers owned entries in `~/.cursor/hooks.json` and its interpreter;
-tracing stays OFF until explicitly enabled. Reload the desktop window after
-installation. If your shell cannot find the CLI, run `uv tool update-shell`
-and open a new terminal.
+The package needs Python 3.11, which uv downloads when needed. If your shell cannot find `traceroot-cursor`, run `uv tool update-shell` and open a new terminal.
 
-The Marketplace route is not available for this preview. For local plugin
-review and setup, see [plugin installation](docs/distribution.md). CLI-installed
-user hooks provide the demonstrated desktop compatibility path.
+`install` adds its own entries to `~/.cursor/hooks.json` and keeps your other hooks. Tracing stays off until you [turn it on](#configuration). Reload the Cursor window afterwards.
 
-### Updating and uninstalling
+The plugin is not on the Cursor Marketplace yet. To try the plugin files locally, see [installation routes](docs/distribution.md).
 
-```sh
-traceroot-cursor status
+To update, stop active agents and turn tracing off before replacing the package:
+
+```bash
 traceroot-cursor disable
-traceroot-cursor uninstall
+uv tool install --upgrade --python 3.11.14 traceroot-cursor
+traceroot-cursor install
 ```
 
-Before updating the runtime, stop active agents and run `disable` with the old
-runtime. Keep capture off while updating the environment, then run `install`
-with the new runtime to refresh owned hook entries, and only then enable.
-Use the same `install`/`uninstall` commands with either route. Disable capture
-and uninstall owned hooks before removing the plugin from Cursor, then remove
-the Python tool with `uv tool uninstall traceroot-cursor`. See
-[distribution](docs/distribution.md) for the complete sequence.
-Install refuses enabled capture. Disable, install, uninstall and enable from
-off wait up to ten seconds for an existing sender to exit. If that wait times
-out, keep capture off and retry maintenance after the sender exits. These
-operations serialize current-version CLI writers; concurrent old CLI writers,
-in-flight old hooks and external configuration edits are outside that contract.
-Uninstall removes owned entries, disables capture and discards queued content.
-A backup of the previous hooks settings is retained alongside the settings.
-Unrelated hook entries are preserved.
-Preservation applies to settings and entries; JSON formatting and file permissions
-may change. The backup records settings immediately before each successful hook
-update. Uninstall leaves that backup rather than restoring an earlier backup file.
-Close other editors of the hooks file during install, update or uninstall.
-Conflict checks are optimistic; external writers do not participate in the
-adapter's locks and can race a final file replacement.
+Then turn tracing on again. To uninstall:
+
+```bash
+traceroot-cursor disable
+traceroot-cursor uninstall
+uv tool uninstall traceroot-cursor
+```
+
+`uninstall` removes only its own hooks and discards unsent traces. See [Update](docs/distribution.md#update) and [Uninstall](docs/distribution.md#uninstall) for what each step keeps and waits for.
+
+---
 
 ## Configuration
 
-In a disposable test account, enable tracing with a dedicated project ingest
-key from [traceroot](https://app.traceroot.ai):
+Tracing is opt-in. Turn it on from a terminal:
 
-```sh
+```bash
 traceroot-cursor enable --endpoint https://app.traceroot.ai
 ```
 
-Enter the key at the prompt. For a self-hosted deployment, set `--endpoint` to
-your traceroot base URL. To omit content, add `--metadata-only` when enabling.
-See [Privacy](#privacy) before enabling capture.
+Enter your traceroot API key at the prompt. Find it at [app.traceroot.ai](https://app.traceroot.ai) → Settings → API Keys, and use a project set aside for this preview.
 
-The private configuration and durable queue are stored in
-`~/.traceroot-desktop`. Do not edit configuration while the sender runs; use the
-CLI to change destination or policy. Changes discard incompatible queued and
-open content. An already transmitted request cannot be recalled.
-Invalid endpoint, key or content settings are rejected before replacing a
-working configuration or discarding its queued content.
+| Setting           | Required | Description                                                                                                     |
+| ----------------- | -------- | --------------------------------------------------------------------------------------------------------------- |
+| API key           | Yes      | Your traceroot API key. Entered at the prompt, never as an option.                                              |
+| `--endpoint`      | Yes      | traceroot base URL: `https://app.traceroot.ai`, or your own address when self-hosting.                          |
+| `--metadata-only` | No       | Leave out prompts, answers, tool input and output, and error messages. See [Privacy](#privacy). Off by default. |
+
+Settings come only from this command, not from environment variables, and are stored with unsent traces in `~/.traceroot-desktop`. To change them, run `enable` again; do not edit the files. Invalid settings are rejected and the working ones kept. Changing the destination, key or content setting discards traces that have not been sent.
+
+To turn tracing off, run `traceroot-cursor disable`.
+
+If nothing shows up in traceroot, run `traceroot-cursor status`. It prints counts of what was accepted, dropped and recovered, without any captured content.
+
+---
 
 ## Sending and retries
 
-One observed terminal generation becomes one root span; successful or failed
-tools with correlatable IDs and durations become children. Aborted and failed
-generations retain available partial observations. A tool without an observed
-completion is marked unfinished, with its end inferred from the last turn
-observation. Timing uses hook arrival clocks and includes dispatch overhead.
-Direct generation matches are preferred. When a tool hook supplies the
-conversation ID as its generation ID, an observed tool start may instead be
-associated with the conversation's sole open prompt, requiring the same
-workspace context. Such children carry `traceroot.desktop.correlation` set to
-`prompt_window` and `traceroot.desktop.correlation_inferred` set to `true`.
-This is a best-effort association, not an authoritative native turn ID.
-On that fallback, unknown completions, ambiguous open turns and mismatched
-workspaces are dropped.
+- A turn is sent in the background when it ends. Closing a chat tab while the agent is still working leaves the turn open for its later results. A turn with no activity for 24 hours can be closed as interrupted.
+- Each network attempt has a five-second limit. A turn is retried for up to 20 attempts and 24 hours, always with the same content and IDs. After a restart, the next hook resumes unsent turns.
+- A turn can be lost when every attempt fails, the local queue is full or damaged, or the settings change before it is sent. A single event can be lost when local state is busy for 100 ms; the agent continues.
+- A successful response means traceroot queued the turn, not that the trace is visible yet. Exactly-once delivery is not promised.
+- Some Cursor versions do not say which turn a tool call belongs to. The call is then attached to the only open turn of that conversation and marked `traceroot.desktop.correlation_inferred`. If the match is ambiguous, the call is dropped. See [tool association](docs/validation.md#tool-association).
 
-Tool ownership prevents known late callbacks from moving into a newer turn.
-Frozen batches are never changed by late results; an unfinished tool can therefore
-remain incomplete after its native command finishes. Ownership retains at most
-4096 hashed IDs for 24 hours from first acceptance, including after disable or
-uninstall; new tools are dropped at capacity rather than evicting live owners.
-Canonical generations may reuse an ID, but inferred ownership for that ID then
-becomes ambiguous. A first-seen late start can still resemble a current start,
-and callbacks after ownership expires are outside that protection window.
-
-Inactivity for 24 hours can seal an inferred interruption. The root records the
-last model ID observed on a turn lifecycle hook (falling back to the model name);
-selected model parameters are not captured.
-Tool-hook model fields do not determine the root model.
-Closing a chat tab while its reported final status is `generating` leaves the
-turn open for later tool results and the terminal `stop` event. Without a later
-terminal event, the existing inactivity recovery still applies.
-Separate model child boundaries require live evidence. Delivery is best effort
-with frozen batch bytes, bounded retry and stable IDs. A successful HTTP response establishes
-queue acceptance, not trace visibility. Restarting the sender or invoking another
-hook resumes compatible pending work. No exactly-once delivery is promised.
-Each network attempt runs in a supervised process with a five-second deadline,
-including DNS resolution. An invalid SQLite database or unsupported schema
-is discarded under the state lock and rebuilt with a `database_reset` diagnostic;
-unrecoverable observations are lost. Malformed queued payloads are discarded.
-Capture is best effort: if the state lock remains busy for 100 ms, the agent
-continues and that observation can be lost.
-Terminal and cloud agents are outside this implementation.
+---
 
 ## Privacy
 
-Enablement records prompt, assistant response, tool input, tool result and error
-text when supplied. Content is bounded and common credential patterns are
-redacted best-effort. Content may
-still contain sensitive information; use `--metadata-only` to omit content.
-JSON-encoded content is decoded recursively for redaction and its formatting
-may be normalized. Unparseable quoted credential values may mask the rest of
-their line; an unparseable credential container may mask the rest of its text.
-Credential-like arrow-function parameters can also mask the remaining source output.
-Unrecognized names and ambiguous text, such as a value separated from its
-credential name by a comma or an unquoted password containing spaces, may not
-be redacted.
-A redaction-policy update discards incompatible queued
-content instead of rewriting or sending it under the new policy.
-Raw thoughts, transcripts, email and workspace paths are not separately captured.
-Hashed workspace context and bounded tool ownership are retained locally for
-correlation; workspace fingerprints are not exported.
+Content is on by default once tracing is enabled. Use `--metadata-only` to leave it out:
+
+|                                                  | Default           | `--metadata-only` |
+| ------------------------------------------------ | ----------------- | ----------------- |
+| Conversation id, turn structure, timestamps      | yes               | yes               |
+| Model name                                       | yes               | yes               |
+| Tool names, success or failure                   | yes               | yes               |
+| Turn outcome                                     | yes               | yes               |
+| Prompts, answers, tool input and output          | yes, up to 16 KiB | no                |
+| Error messages (they can quote files or prompts) | yes, up to 16 KiB | no                |
+
+Your traceroot key and common credential patterns are masked before anything is stored or sent. Masking is best effort, so content can still contain sensitive information:
+
+- Unrecognized names and ambiguous text may not be masked, such as a value separated from its credential name by a comma, or an unquoted password containing spaces.
+- Masking can also hide too much: an unreadable credential value, or code with a credential-like arrow-function parameter, can mask the rest of the output.
+- JSON inside content is decoded for masking, so its formatting may change.
+
+Email addresses and workspace paths are not collected as separate fields, but they can appear inside captured content. A hash of the workspace is kept locally to match tool calls and is never sent.
+
+---
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE).
