@@ -528,6 +528,27 @@ def test_wrapped_opaque_authorization_values_keep_redaction_coverage(tmp_path, s
 
 
 @pytest.mark.parametrize("scheme", ["Basic", "Bearer", "Token"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("parameter", ["nonce", "custom"])
+@pytest.mark.parametrize("quoted", [False, True])
+def test_wrapped_authorization_parameter_values_remain_redacted(
+    tmp_path, scheme, newline, parameter, quoted
+):
+    value = '"synthetic-wrapped-secret"' if quoted else "synthetic-wrapped-secret"
+    text = (
+        f'Authorization: {scheme} token="synthetic-primary", {parameter}='
+        + newline
+        + value
+        + newline
+        + "SAFE_KEEP_AFTER"
+    )
+    for content in captured_tool_content(tmp_path, text):
+        assert b"synthetic-wrapped-secret" not in content
+        assert b"synthetic-primary" not in content
+        assert b"SAFE_KEEP_AFTER" in content
+
+
+@pytest.mark.parametrize("scheme", ["Basic", "Bearer", "Token"])
 def test_nested_auth_parameter_credential_label_is_not_a_value(tmp_path, scheme):
     text = f'Authorization: {scheme} note:password="synthetic-auth-secret"\nSAFE_KEEP_AFTER'
     for content in captured_tool_content(tmp_path, text):
@@ -615,6 +636,7 @@ def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path
         "8:content-16KiB:metadata-secret-redaction:24h",
         "9:content-16KiB:metadata-secret-redaction:24h",
         "10:content-16KiB:metadata-secret-redaction:24h",
+        "11:content-16KiB:metadata-secret-redaction:24h",
     ],
 )
 def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch, old_policy):
