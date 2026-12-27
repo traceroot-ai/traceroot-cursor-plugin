@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -637,6 +638,7 @@ def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path
         "9:content-16KiB:metadata-secret-redaction:24h",
         "10:content-16KiB:metadata-secret-redaction:24h",
         "11:content-16KiB:metadata-secret-redaction:24h",
+        "12:content-16KiB:metadata-secret-redaction:24h",
     ],
 )
 def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch, old_policy):
@@ -752,6 +754,51 @@ def test_state_lock_contention_does_not_reset_valid_database(tmp_path):
         assert db.execute(
             "select count(*) from diagnostics where reason='database_reset'"
         ).fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "AWS_SECRET_ACCESS_KEY=synthetic-value\nSAFE_KEEP_AFTER",
+        "aws_secret_access_key = synthetic-value\nSAFE_KEEP_AFTER",
+        "DATABASE_URL=postgres://app:synthetic-value@db/x\nSAFE_KEEP_AFTER",
+        "DB_PASSWD=synthetic-value\nSAFE_KEEP_AFTER",
+        "PRIVATE_KEY=synthetic-value\nSAFE_KEEP_AFTER",
+        '{"private_key":"synthetic-value","note":"SAFE_KEEP_AFTER"}',
+        '{"Cookie":"session=synthetic-value","note":"SAFE_KEEP_AFTER"}',
+        "-----BEGIN {0}-----\nsynthetic-value\n-----END {0}-----\nSAFE_KEEP_AFTER".format("PRIVATE KEY"),
+        "remote: ghp_syntheticvalue\nSAFE_KEEP_AFTER",
+        "Cookie: theme=dark; session=synthetic-value\nSAFE_KEEP_AFTER",
+        "Authorization: ApiKey synthetic-value\nSAFE_KEEP_AFTER",
+        'Authorization: Digest username="u", response="synthetic-value"\nSAFE_KEEP_AFTER',
+        'password="token: abc synthetic-value"\nSAFE_KEEP_AFTER',
+        'api_key = "my_secret=abc synthetic-value"\nSAFE_KEEP_AFTER',
+    ],
+)
+def test_common_credential_forms_are_redacted_before_persistence(tmp_path, text):
+    for content in captured_tool_content(tmp_path, text):
+        assert b"synthetic-value" not in content
+        assert b"syntheticvalue" not in content
+        assert b"SAFE_KEEP_AFTER" in content
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see https://example.com:8080/path?q=a@b for details",
+        "git clone git@github.com:traceroot-ai/traceroot.git",
+        "const cookie: string = name; keyboard access is a key feature",
+        "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----",
+    ],
+)
+def test_ordinary_text_is_not_redacted(text):
+    assert adapter.redact_text(text, "dedicated-project-key") == text
+
+
+def test_long_label_chain_is_bounded():
+    started = time.perf_counter()
+    adapter.redact_text("token=" * 17000, "dedicated-project-key")
+    assert time.perf_counter() - started < 2
 
 
 def test_secret_object_keys_are_redacted_before_persistence(tmp_path):

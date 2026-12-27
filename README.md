@@ -7,8 +7,9 @@ Each observed terminal generation becomes a root span with correlated tool
 children, grouped by conversation session. Model identification is recorded on
 the root; individual model-step boundaries remain unverified.
 
-This is a limited desktop preview. Native validation on Grok Build 3.34.14
-includes inferred tool association and a failed latency target. See
+This is a limited desktop preview. Native validation covers Grok Build 3.34.14
+on macOS and 3.34.23 on Linux, and includes inferred tool association and a
+latency target missed on macOS. See
 [validation results and support limits](docs/validation.md) before use.
 
 ## Installation
@@ -17,10 +18,8 @@ Install [uv](https://docs.astral.sh/uv/). The adapter requires Python 3.11;
 uv downloads it automatically when needed. The Python package provides the
 `traceroot-cursor` CLI.
 
-Install from a reviewed checkout containing the adapter:
-
 ```sh
-uv tool install --python 3.11.14 .
+uv tool install --python 3.11.14 traceroot-desktop
 traceroot-cursor install
 ```
 
@@ -137,6 +136,9 @@ JSON-encoded content is decoded recursively for redaction and its formatting
 may be normalized. Unparseable quoted credential values may mask the rest of
 their line; an unparseable credential container may mask the rest of its text.
 Credential-like arrow-function parameters can also mask the remaining source output.
+Unrecognized names and ambiguous text, such as a value separated from its
+credential name by a comma or an unquoted password containing spaces, may not
+be redacted.
 A redaction-policy update discards incompatible queued
 content instead of rewriting or sending it under the new policy.
 Raw thoughts, transcripts, email and workspace paths are not separately captured.

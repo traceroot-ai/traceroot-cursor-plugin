@@ -5,15 +5,15 @@
 The Cursor plugin and direct CLI use the same installed Python adapter and
 private capture configuration. Both require explicit enablement with a dedicated
 project key. See [native validation](validation.md) for the limited preview's
-capabilities, failed latency samples and remaining gaps. Marketplace listing
-and Python registry publication are separate release steps and have not occurred.
+capabilities, failed latency samples and remaining gaps. The Python package is
+published on PyPI; a Marketplace listing is a separate step and has not occurred.
 
 ## Install the Python runtime
 
-From a reviewed checkout, outside an agent turn:
+Outside an agent turn:
 
 ```sh
-uv tool install --python 3.11.14 .
+uv tool install --python 3.11.14 traceroot-desktop
 traceroot-cursor install
 ```
 
@@ -33,7 +33,8 @@ for keys. Install uses a persistent environment; do not register an ephemeral
 
 ## Add the Cursor plugin
 
-For local review before listing, copy the plugin files from this checkout:
+For local review before listing, copy the plugin files from a checkout of this
+repository:
 
 ```sh
 mkdir -p ~/.cursor/plugins/local/traceroot-observability
@@ -78,7 +79,7 @@ Stop active agents and disable with the old runtime before replacing files:
 
 ```sh
 traceroot-cursor disable
-uv tool install --reinstall --python 3.11.14 .
+uv tool install --upgrade --python 3.11.14 traceroot-desktop
 traceroot-cursor install
 traceroot-cursor enable --endpoint https://app.traceroot.ai
 ```

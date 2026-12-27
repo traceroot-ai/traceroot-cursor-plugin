@@ -46,6 +46,19 @@ open/queued content; a separate guarded test harness restored the original
 user-hook and backup bytes and modes. This does not establish a native update
 across different runtime binaries with an old worker still loaded.
 
+A later run of `5845433` used Grok Build 3.34.23 on Linux x64 with the installed
+wheel and source archive, eight synthetic prompts and a seeded local TraceRoot
+project. Capture OFF, two turns in one chat, a failed then recovered Shell,
+closing the chat tab while a command ran, metadata-only capture, stopping a
+running command, an outage with identical-byte recovery, and install/disable/
+uninstall all behaved as documented; protobuf and API responses agreed. After
+the tab closed, the tool result, answer and `stop` still arrived in the same turn.
+Killing an in-flight sender and upgrading with queued content were replayed from
+recorded payloads rather than demonstrated natively. That run also showed common
+credential forms, such as `AWS_SECRET_ACCESS_KEY` and database URL passwords,
+passing through unredacted; the redaction rules now cover them, checked by
+component tests and installed-package checks rather than another native run.
+
 ## Latency
 
 The two 24-call enabled-capture samples had candidate-subprocess p95 values of
@@ -54,6 +67,9 @@ the 100 ms target. A separate seven-call post-update smoke had p95/max 68.567 ms
 it does not replace those failed samples or the historical 135 ms p95 result.
 These measurements exclude the test gate and host dispatch; they are not a
 whole-host latency benchmark or evidence of an unavoidable upstream floor.
+
+On Linux with Grok Build 3.34.23, 41 enabled calls had a p95 of 87.2 ms and a
+maximum of 97.7 ms. This does not change the macOS result.
 
 ## Distribution validation
 
@@ -91,7 +107,7 @@ receivers/senders stopped. Other plugins were left untouched.
 ## Remaining gaps
 
 On the named Mac build, individual model-step boundaries, generation-level errors,
-actual native late callbacks, tab/session closure, live 24-hour inactivity recovery, hosted ingest
+actual native late callbacks, live 24-hour inactivity recovery, hosted ingest
 and downstream replay effects remain unverified. Restart alone does not seal a
 still-active generation. This remains a limited desktop preview.
 

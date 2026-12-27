@@ -19,7 +19,7 @@ DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
-POLICY = "12:content-16KiB:metadata-secret-redaction:24h"
+POLICY = "13:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -31,7 +31,7 @@ EVENTS = {
     "stop",
 }
 TOOL_EVENTS = {"preToolUse", "postToolUse", "postToolUseFailure"}
-SECRET_NAME = r"(?:api[_-]?key|password|token|authorization|secret)"
+SECRET_NAME = r"(?:api[_-]?key|(?:access|private)[_-]?key|password|passwd|token|authorization|secret)"
 ASSIGNMENT = r"""[\\"']*\s*(?::=|=>|[:=])\s*"""
 SECRET_ASSIGNMENT = SECRET_NAME + ASSIGNMENT
 QUOTED = (
@@ -41,11 +41,15 @@ QUOTED = (
 )
 BARE = r"""[^\s"',;}]+"""
 # Keep later credential labels available for their own value-redaction match.
-VALUE_GUARD = r"""(?![\\"']*[a-z0-9_.=:-]*""" + SECRET_ASSIGNMENT + ")"
+# The length bound keeps long unbroken text linear.
+LABEL = r"""[\\"']*[a-z0-9_.=:-]{0,128}""" + SECRET_NAME
+VALUE_GUARD = "(?!" + LABEL + ASSIGNMENT + ")"
+# A quoted string is a label only when its closing quote precedes the operator.
+QUOTED_GUARD = "(?!" + LABEL + r"""[\\"']+\s*(?::=|=>|[:=]))"""
 AUTH_PARAMETER = r"[a-z_][a-z0-9_.-]*" + ASSIGNMENT
-AUTH_ATOM = VALUE_GUARD + "(?:" + QUOTED + "|" + BARE + ")"
+AUTH_ATOM = "(?:" + QUOTED_GUARD + QUOTED + "|" + VALUE_GUARD + BARE + ")"
 AUTH_VALUE = (
-    r"(?:(?:Basic|Bearer|Token)\s+(?:"
+    r"(?:(?:Basic|Bearer|Token|ApiKey|Digest)\s+(?:"
     + AUTH_PARAMETER
     + r")?)+"
     + AUTH_ATOM
@@ -64,16 +68,27 @@ SECRET = re.compile(
     + AUTH_VALUE
     + "|"
     + SECRET_ASSIGNMENT
-    + VALUE_GUARD
     + "(?:"
+    + QUOTED_GUARD
     + QUOTED
     + "|"
+    + VALUE_GUARD
+    + "(?:"
     + SCHEME_VALUE
     + "|"
     + BARE
-    + "))"
+    + ")))"
 )
-SECRET_FIELD = re.compile("(?i)" + SECRET_NAME + "$")
+SECRET_FIELD = re.compile("(?i)(?:" + SECRET_NAME + "|cookie)$")
+PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL
+)
+# Credentials recognized by their own shape rather than by a field name.
+SHAPED_SECRET = re.compile(
+    r"(?i)\b(?:gh[pousr]_|github_pat_)[a-z0-9_]{8,}|"
+    r"""\b(?:set-)?cookie:[ \t]*[^\s=;,"']+=[^\r\n"']*"""
+)
+URL_PASSWORD = re.compile(r"""(://[^\s:/@"']{0,256}:)[^\s/@"']{1,1024}(?=@)""")
 # A marker followed by an expression is not a finished scalar value.
 SCALAR_MARKER = (
     r"\[[a-z_][a-z0-9_-]*\]"
@@ -306,7 +321,7 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
 
 
 def redact_text(value: str, key: str) -> str:
-    value = value.replace(key, "[redacted]")
+    value = PRIVATE_KEY.sub("[redacted]", value.replace(key, "[redacted]"))
     # Decode only to locate container ends. Equal-length padding keeps source
     # offsets intact when key replacement introduced an unquoted marker.
     parse_view = REDACTION_MARKER.sub(lambda match: "0".ljust(len(match[0])), value)
@@ -323,7 +338,8 @@ def redact_text(value: str, key: str) -> str:
         pieces.extend((value[position : match.start()], "[redacted]"))
         position = end
     pieces.append(value[position:])
-    return SECRET.sub("[redacted]", "".join(pieces)).encode(errors="replace").decode()
+    value = SHAPED_SECRET.sub("[redacted]", SECRET.sub("[redacted]", "".join(pieces)))
+    return URL_PASSWORD.sub(r"\1[redacted]", value).encode(errors="replace").decode()
 
 
 def clean(value: Any, key: str) -> str:

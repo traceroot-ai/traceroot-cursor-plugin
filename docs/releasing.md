@@ -4,8 +4,7 @@
 
 A version bump, a GitHub release, a Python registry publication and a Cursor
 Marketplace listing are separate steps. Feature pushes and ordinary merges do
-not publish packages or releases. No initial package or marketplace listing has
-been published from this preview.
+not publish packages or releases.
 
 ## Prepare a version bump
 
@@ -66,14 +65,12 @@ before the first upload; an absent public package does not establish that its
 name is available. Keep the same owner, repository, workflow and environment
 values listed above. Verify these account settings directly before publishing.
 
-Once a version is actually available on PyPI, users can install it directly:
+Once a version is available on PyPI, users can install it directly:
 
 ```sh
 uv tool install --python 3.11.14 traceroot-desktop==0.1.0
 ```
 
-That is the initial-version example for after publication. Until then, install
-from a reviewed checkout as described in [distribution](distribution.md).
 Validate registry metadata/provenance and a clean install after publication.
 
 ## Release announcement
