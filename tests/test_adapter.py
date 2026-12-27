@@ -489,6 +489,52 @@ def test_auth_parameters_and_next_line_credentials_do_not_escape_redaction(tmp_p
         assert b"SAFE_KEEP_AFTER" in content
 
 
+@pytest.mark.parametrize("scheme", ["Basic", "Bearer", "Token"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("shape", ["section", "quoted", "empty", "nested"])
+def test_authorization_does_not_consume_later_credential_labels(tmp_path, scheme, newline, shape):
+    text = {
+        "section": f'authorization: {scheme}\ncredentials:\n  password: "synthetic-auth-secret"',
+        "quoted": f'"authorization": {scheme}\n"password": "synthetic-auth-secret"',
+        "empty": f'AUTHORIZATION={scheme}\nEMPTY=\nDB_PASSWORD="synthetic-auth-secret"',
+        "nested": f'Authorization: {scheme} note=password="synthetic-auth-secret"',
+    }[shape].replace("\n", newline)
+    for content in captured_tool_content(tmp_path, text + newline + "SAFE_KEEP_AFTER"):
+        assert b"synthetic-auth-secret" not in content
+        assert b"SAFE_KEEP_AFTER" in content
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'authorization:\n"password": "synthetic-auth-secret"',
+        'token=\nDB_PASSWORD="synthetic-auth-secret"',
+        'Authorization: Bearer note:password="synthetic-auth-secret"',
+        'Bearer token="synthetic-auth-secret"',
+    ],
+)
+def test_credential_labels_are_not_consumed_as_bare_values(tmp_path, text):
+    for content in captured_tool_content(tmp_path, text + "\nSAFE_KEEP_AFTER"):
+        assert b"synthetic-auth-secret" not in content
+        assert b"SAFE_KEEP_AFTER" in content
+
+
+@pytest.mark.parametrize("scheme", ["Basic", "Bearer", "Token"])
+def test_wrapped_opaque_authorization_values_keep_redaction_coverage(tmp_path, scheme):
+    text = f"Authorization: {scheme}\nsynthetic-auth-secret\nSAFE_KEEP_AFTER"
+    for content in captured_tool_content(tmp_path, text):
+        assert b"synthetic-auth-secret" not in content
+        assert b"SAFE_KEEP_AFTER" in content
+
+
+@pytest.mark.parametrize("scheme", ["Basic", "Bearer", "Token"])
+def test_nested_auth_parameter_credential_label_is_not_a_value(tmp_path, scheme):
+    text = f'Authorization: {scheme} note:password="synthetic-auth-secret"\nSAFE_KEEP_AFTER'
+    for content in captured_tool_content(tmp_path, text):
+        assert b"synthetic-auth-secret" not in content
+        assert b"SAFE_KEEP_AFTER" in content
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -568,6 +614,7 @@ def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path
         "7:content-16KiB:metadata-secret-redaction:24h",
         "8:content-16KiB:metadata-secret-redaction:24h",
         "9:content-16KiB:metadata-secret-redaction:24h",
+        "10:content-16KiB:metadata-secret-redaction:24h",
     ],
 )
 def test_old_redaction_policy_batches_are_discarded_without_rewriting(tmp_path, monkeypatch, old_policy):

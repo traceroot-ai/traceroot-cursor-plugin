@@ -19,7 +19,7 @@ DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
-POLICY = "10:content-16KiB:metadata-secret-redaction:24h"
+POLICY = "11:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
     "beforeSubmitPrompt",
@@ -40,20 +40,37 @@ QUOTED = (
     r"""\\+["'][^\r\n]*|["'][^\r\n]*)"""
 )
 BARE = r"""[^\s"',;}]+"""
-AUTH_PARAMETER = r"[a-z_][a-z0-9_.-]*" + ASSIGNMENT
+HORIZONTAL_ASSIGNMENT = ASSIGNMENT.replace(r"\s", r"[ \t]")
+# A following credential label belongs to its own observation in free text.
+VALUE_GUARD = r"""(?![\\"']*[a-z0-9_.=:-]*""" + SECRET_NAME + HORIZONTAL_ASSIGNMENT + ")"
+AUTH_PARAMETER = r"[a-z_][a-z0-9_.-]*" + HORIZONTAL_ASSIGNMENT
+AUTH_ATOM = VALUE_GUARD + "(?:" + QUOTED + "|" + BARE + ")"
 AUTH_VALUE = (
-    r"(?:(?:Basic|Bearer|Token)\s+(?:" + AUTH_PARAMETER + r")?)+"
-    r"(?:" + QUOTED + "|" + BARE + ")"
-    r"(?:[ \t]*,[ \t]*" + AUTH_PARAMETER + "(?:" + QUOTED + "|" + BARE + "))*"
+    r"(?:(?:(?:Basic|Bearer|Token)[ \t]+(?:"
+    + AUTH_PARAMETER
+    + r")?)+"
+    + AUTH_ATOM
+    + r"(?:[ \t]*,[ \t]*"
+    + AUTH_PARAMETER
+    + AUTH_ATOM
+    + ")*"
+    # Keep existing wrapped opaque values without parsing parameters across lines.
+    + r"|(?:Basic|Bearer|Token)\s+"
+    + VALUE_GUARD
+    + BARE
+    + ")"
 )
-SCHEME_VALUE = r"(?:Basic|Bearer)\s+(?![a-z0-9_.-]*" + SECRET_ASSIGNMENT + ")" + BARE
+SCHEME_VALUE = r"(?:Basic|Bearer)\s+" + VALUE_GUARD + BARE
 SECRET = re.compile(
-    r"""(?i)(bearer\s+[^\s"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"""
+    r"(?i)(bearer\s+"
+    + VALUE_GUARD
+    + r"""[^\s"',;]+|(?:sk|tr)-[a-z0-9_-]{8,}|"""
     + "authorization"
     + ASSIGNMENT
     + AUTH_VALUE
     + "|"
     + SECRET_ASSIGNMENT
+    + VALUE_GUARD
     + "(?:"
     + QUOTED
     + "|"
