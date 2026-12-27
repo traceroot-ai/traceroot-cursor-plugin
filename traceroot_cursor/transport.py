@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .adapter import MAX_TURN
+from .adapter import MAX_TURN, PACKAGE, package_version
 
 REQUEST_TIMEOUT = 5
 
@@ -23,7 +23,7 @@ def deliver(endpoint: str, key: str, payload: bytes) -> tuple[int, str]:
     header = json.dumps({"endpoint": endpoint, "key": key, "parent": os.getpid()}).encode() + b"\n"
     try:
         result = subprocess.run(
-            [sys.executable, "-I", "-m", "desktop_tracing.transport"],
+            [sys.executable, "-I", "-m", "traceroot_cursor.transport"],
             input=header + payload,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -62,6 +62,8 @@ def main() -> None:
             headers={
                 "Authorization": "Bearer " + header["key"],
                 "Content-Type": "application/x-protobuf",
+                "x-traceroot-sdk-name": PACKAGE,
+                "x-traceroot-sdk-version": package_version(),
             },
         )
         status, retry_after = 0, ""

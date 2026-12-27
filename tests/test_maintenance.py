@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from desktop_tracing import cli
+from traceroot_cursor import cli
 
 
 def configuration(home, enabled):
@@ -15,9 +15,9 @@ def configuration(home, enabled):
         json.dumps(
             {
                 "enabled": enabled,
-                "endpoint": "https://example.invalid",
-                "key": "test-only",
-                "content": True,
+                "host_url": "https://example.invalid",
+                "api_key": "test-only",
+                "capture_content": True,
             }
         )
     )
@@ -33,7 +33,7 @@ def holder(home, tmp_path):
             """
 import sys,time
 from pathlib import Path
-from desktop_tracing.cli import sender_lock
+from traceroot_cursor.cli import sender_lock
 home,ready,release=map(Path,sys.argv[1:])
 with sender_lock(home,filename='worker.lock'):
     ready.touch()
@@ -103,7 +103,7 @@ def test_disable_releases_sender_lock_before_waiting_for_worker(tmp_path):
             """
 import sys,time
 from pathlib import Path
-from desktop_tracing.cli import sender_lock,read_config
+from traceroot_cursor.cli import sender_lock,read_config
 home,ready=map(Path,sys.argv[1:])
 with sender_lock(home,filename='worker.lock'):
     ready.touch()
@@ -144,6 +144,11 @@ def test_enable_releases_worker_lock_before_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "launch", launch)
     cli.configure(
         home,
-        {"enabled": True, "endpoint": "https://example.invalid", "key": "test-only", "content": True},
+        {
+            "enabled": True,
+            "host_url": "https://example.invalid",
+            "api_key": "test-only",
+            "capture_content": True,
+        },
     )
     assert seen == [True]

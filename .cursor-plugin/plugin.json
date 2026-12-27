@@ -1,7 +1,7 @@
 {
   "name": "traceroot-observability",
   "version": "0.1.0",
-  "description": "Opt-in tracing for local desktop agent turns and correlated tools. Requires the traceroot Python CLI and explicit capture enablement.",
+  "description": "Trace Cursor sessions to traceroot",
   "author": { "name": "traceroot" },
   "homepage": "https://traceroot.ai",
   "repository": "https://github.com/traceroot-ai/traceroot-cursor-plugin",

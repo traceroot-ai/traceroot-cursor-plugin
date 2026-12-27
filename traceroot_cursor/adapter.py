@@ -15,11 +15,13 @@ from urllib.parse import urlsplit
 
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
+PACKAGE = "traceroot-cursor"
 DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
 MAX_ATTEMPTS = 20
+MAX_STATUS = 2000
 POLICY = "13:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
@@ -175,6 +177,13 @@ def reset_database(path: Path) -> sqlite3.Connection:
     return db
 
 
+def package_version() -> str:
+    # Imported on use: most hook calls never need it.
+    from importlib.metadata import version
+
+    return version(PACKAGE)
+
+
 def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -183,8 +192,8 @@ def parse_config(config: Any) -> dict[str, Any] | None:
     try:
         if not isinstance(config, dict) or config.get("enabled") is not True:
             return None
-        key = config["key"]
-        url = urlsplit(config["endpoint"])
+        key = config["api_key"]
+        url = urlsplit(config["host_url"])
         if (
             not isinstance(key, str)
             or not key
@@ -212,11 +221,16 @@ def parse_config(config: Any) -> dict[str, Any] | None:
             host = f"[{host}]"
         port = url.port or (443 if url.scheme == "https" else 80)
         endpoint = f"{url.scheme}://{host}:{port}/api/v1/public/traces"
-        content = config.get("content", True)
+        content = config.get("capture_content", True)
         if not isinstance(content, bool):
             return None
         binding = json.dumps([endpoint, digest(key), content, POLICY], separators=(",", ":"))
-        return {"key": key, "endpoint": endpoint, "content": content, "binding": binding}
+        return {
+            "api_key": key,
+            "endpoint": endpoint,
+            "capture_content": content,
+            "binding": binding,
+        }
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
 
@@ -406,7 +420,7 @@ def observation(payload: dict[str, Any], config: dict[str, Any]) -> dict[str, An
         value = payload.get(field)
         if isinstance(value, str):
             result[field] = (
-                digest(value) if field == "tool_use_id" else redact_text(value, config["key"])[:256]
+                digest(value) if field == "tool_use_id" else redact_text(value, config["api_key"])[:256]
             )
     duration = payload.get("duration")
     if (
@@ -415,17 +429,33 @@ def observation(payload: dict[str, Any], config: dict[str, Any]) -> dict[str, An
         and 0 <= duration <= DAY * 1000
     ):
         result["duration"] = duration
-    if config["content"]:
+    failure = payload.get("failure_type")
+    if isinstance(failure, str) and re.fullmatch(r"[a-z_]{1,64}", failure):
+        result["failure_type"] = failure
+    if config["capture_content"]:
         for field in CONTENT_FIELDS:
             if field in payload:
-                result[field] = clean(payload[field], config["key"])
+                result[field] = clean(payload[field], config["api_key"])
     return result
+
+
+def error_text(event: dict[str, Any]) -> str:
+    """Return the readable error; the full stored value stays in `error.message`."""
+    text = event.get("error_message", "")
+    try:
+        decoded = json.loads(text)
+        if isinstance(decoded, str):
+            text = decoded
+    except (ValueError, RecursionError):
+        pass
+    return text[:MAX_STATUS].encode(errors="replace").decode()
 
 
 def make_batch(turn_id: str, session: str, events: list[dict[str, Any]], outcome: str) -> bytes:
     req = ExportTraceServiceRequest()
     scope = req.resource_spans.add().scope_spans.add()
-    scope.scope.name = "traceroot.desktop"
+    scope.scope.name = PACKAGE
+    scope.scope.version = package_version()
     trace = bytes.fromhex(turn_id[:32])
     start = events[0]["time"]
     end = max(event["time"] for event in events)
@@ -452,16 +482,16 @@ def make_batch(turn_id: str, session: str, events: list[dict[str, Any]], outcome
             item.attributes.add(key=k).value.string_value = v
         path = item.attributes.add(key="traceroot.span.path").value.array_value
         if parent:
-            path.values.add().string_value = "Desktop turn"
+            path.values.add().string_value = "Cursor Turn"
             item.attributes.add(
                 key="traceroot.span.ids_path"
             ).value.array_value.values.add().string_value = parent.hex()
         path.values.add().string_value = name
         return item
 
-    attrs = {"traceroot.desktop.outcome": outcome}
+    attrs = {"traceroot.cursor.outcome": outcome}
     if outcome == "interrupted":
-        attrs["traceroot.desktop.inferred"] = "true"
+        attrs["traceroot.cursor.inferred"] = "true"
     for event in events:
         if event["event"] == "beforeSubmitPrompt" and "prompt" in event:
             attrs["traceroot.span.input"] = event["prompt"]
@@ -472,7 +502,7 @@ def make_batch(turn_id: str, session: str, events: list[dict[str, Any]], outcome
         )
         if model:
             attrs["gen_ai.request.model"] = model
-    root = span("Desktop turn", "AGENT", "root", start, end, attrs)
+    root = span("Cursor Turn", "AGENT", "root", start, end, attrs)
     if outcome == "error":
         root.status.code = 2
     starts: dict[str, dict[str, Any]] = {}
@@ -492,9 +522,9 @@ def make_batch(turn_id: str, session: str, events: list[dict[str, Any]], outcome
             )
             values = {}
             correlation = (begin or event).get("correlation", "generation")
-            values["traceroot.desktop.correlation"] = correlation
+            values["traceroot.cursor.correlation"] = correlation
             if correlation == "prompt_window":
-                values["traceroot.desktop.correlation_inferred"] = "true"
+                values["traceroot.cursor.correlation_inferred"] = "true"
             for field, attr in (
                 ("tool_input", "traceroot.span.input"),
                 ("tool_output", "traceroot.span.output"),
@@ -513,17 +543,21 @@ def make_batch(turn_id: str, session: str, events: list[dict[str, Any]], outcome
                 root.span_id,
             )
             if event["event"] == "postToolUseFailure":
+                failure = event.get("failure_type", "error")
                 child.status.code = 2
+                child.status.message = error_text(event) or f"Tool call failed: {failure}"
+                exception = child.events.add(name="exception", time_unix_nano=child.end_time_unix_nano)
+                exception.attributes.add(key="exception.type").value.string_value = failure
             finished.add(tool)
     for tool, begin in starts.items():
         if tool not in finished:
             values = {
-                "traceroot.desktop.outcome": "unfinished",
-                "traceroot.desktop.end_inferred": "true",
-                "traceroot.desktop.correlation": begin.get("correlation", "generation"),
+                "traceroot.cursor.outcome": "unfinished",
+                "traceroot.cursor.end_inferred": "true",
+                "traceroot.cursor.correlation": begin.get("correlation", "generation"),
             }
             if begin.get("correlation") == "prompt_window":
-                values["traceroot.desktop.correlation_inferred"] = "true"
+                values["traceroot.cursor.correlation_inferred"] = "true"
             if "tool_input" in begin:
                 values["traceroot.span.input"] = begin["tool_input"]
             span(
@@ -598,6 +632,7 @@ def load_events(raw: str) -> list[dict[str, Any]]:
                 "model",
                 "model_id",
                 "status",
+                "failure_type",
             ) or not isinstance(value, str):
                 raise ValueError("invalid event field")
     return events
@@ -744,7 +779,7 @@ def record(home: Path, payload: dict[str, Any]) -> None:
             namespace = (os.urandom(16).hex(),)
             db.execute("insert into metadata values ('namespace',?)", namespace)
         identity = digest(json.dumps([namespace[0], session, generation]))
-        if redact_text(session, config["key"]) != session:
+        if redact_text(session, config["api_key"]) != session:
             session = "redacted-" + digest(session)
         item = observation(payload, config)
         if payload["hook_event_name"] in TOOL_EVENTS:

@@ -8,25 +8,25 @@ from types import SimpleNamespace
 
 import pytest
 
-from desktop_tracing import adapter, cli
-from desktop_tracing import transport
+from traceroot_cursor import adapter, cli
+from traceroot_cursor import transport
 
 
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize(
     "change",
     [
-        {"endpoint": "http://not-loopback.example"},
-        {"endpoint": "https://example.invalid/unsupported"},
-        {"content": "yes"},
-        {"key": "invalid key with spaces"},
+        {"host_url": "http://not-loopback.example"},
+        {"host_url": "https://example.invalid/unsupported"},
+        {"capture_content": "yes"},
+        {"api_key": "invalid key with spaces"},
     ],
 )
 def test_rejected_enable_preserves_previous_configuration_and_capture(
     tmp_path, monkeypatch, existing, change
 ):
     home = tmp_path / "private"
-    values = {"enabled": True, "endpoint": "https://example.invalid", "key": "original-project-key"}
+    values = {"enabled": True, "host_url": "https://example.invalid", "api_key": "original-project-key"}
     if existing:
         cli.atomic_json(home / "config.json", values)
         adapter.record(
@@ -66,7 +66,7 @@ def test_installed_subprocesses_keep_python_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.subprocess, "Popen", lambda args, **kwargs: calls.append(args))
     cli.launch(tmp_path)
     assert calls == [
-        [sys.executable, "-I", "-m", "desktop_tracing.cli", "--home", str(tmp_path), "send"]
+        [sys.executable, "-I", "-m", "traceroot_cursor.cli", "--home", str(tmp_path), "send"]
     ]
     calls.clear()
     monkeypatch.setattr(
@@ -77,12 +77,12 @@ def test_installed_subprocesses_keep_python_isolation(tmp_path, monkeypatch):
         ),
     )
     assert transport.deliver("https://example.invalid", "test-only", b"synthetic") == (200, "")
-    assert calls == [[sys.executable, "-I", "-m", "desktop_tracing.transport"]]
+    assert calls == [[sys.executable, "-I", "-m", "traceroot_cursor.transport"]]
 
 
 def test_isolated_user_hook_migrates_old_command_and_uninstalls(tmp_path):
     home, hooks = tmp_path / "private", tmp_path / "hooks.json"
-    old = shlex.join([sys.executable, "-m", "desktop_tracing.cli", "--home", str(home), "hook"])
+    old = shlex.join([sys.executable, "-m", "traceroot_cursor.cli", "--home", str(home), "hook"])
     hooks.write_text(
         json.dumps(
             {
@@ -136,7 +136,7 @@ def test_plugin_uninstall_purges_content_and_keeps_legacy_settings(tmp_path, mon
     cli.install(home, hooks)
     original = hooks.read_bytes()
     monkeypatch.setattr(cli, "launch", lambda _: None)
-    cli.configure(home, {"enabled": True, "endpoint": "https://example.invalid", "key": "test-only"})
+    cli.configure(home, {"enabled": True, "host_url": "https://example.invalid", "api_key": "test-only"})
     adapter.record(
         home,
         {
@@ -159,7 +159,7 @@ def test_plugin_update_refuses_enabled_capture(tmp_path):
     home.mkdir()
     cli.atomic_json(
         home / "config.json",
-        {"enabled": True, "endpoint": "https://example.invalid", "key": "test-only"},
+        {"enabled": True, "host_url": "https://example.invalid", "api_key": "test-only"},
     )
     with pytest.raises(ValueError, match="disable"):
         cli.install(home, tmp_path / "hooks.json", plugin=True)
@@ -219,18 +219,18 @@ def test_launcher_missing_runtime_fails_open_without_creating_state(tmp_path):
     )
     assert result.returncode == 1
     assert result.stdout == ""
-    assert not (tmp_path / ".traceroot-desktop").exists()
+    assert not (tmp_path / ".traceroot-cursor").exists()
 
 
 def test_launcher_preserves_spaces_and_uses_isolated_python(tmp_path):
     root = Path(__file__).resolve().parents[1]
     home = tmp_path / "user home"
-    (home / ".traceroot-desktop").mkdir(parents=True)
+    (home / ".traceroot-cursor").mkdir(parents=True)
     executable = tmp_path / "runtime with spaces"
     result_file = tmp_path / "args.json"
     executable.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + shlex.quote(str(result_file)) + "\n")
     executable.chmod(0o700)
-    (home / ".traceroot-desktop/python-path").write_text(str(executable) + "\n")
+    (home / ".traceroot-cursor/python-path").write_text(str(executable) + "\n")
     result = subprocess.run(
         ["/bin/sh", str(root / "scripts/hook.sh")],
         input="{}",
@@ -243,7 +243,30 @@ def test_launcher_preserves_spaces_and_uses_isolated_python(tmp_path):
     assert result_file.read_text().splitlines() == [
         "-I",
         "-m",
-        "desktop_tracing.cli",
+        "traceroot_cursor.cli",
         "--plugin",
         "hook",
     ]
+
+
+@pytest.mark.parametrize(
+    "options,host_url,content",
+    [
+        ([], "https://app.traceroot.ai", True),
+        (["--host-url", "https://self.example"], "https://self.example", True),
+        (["--metadata-only"], "https://app.traceroot.ai", False),
+    ],
+)
+def test_enable_stores_the_shared_setting_names(tmp_path, monkeypatch, options, host_url, content):
+    monkeypatch.setattr(cli, "launch", lambda _: None)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: "test-only")
+    monkeypatch.setattr(sys, "argv", ["traceroot-cursor", "--home", str(tmp_path), "enable", *options])
+    cli.main()
+    assert json.loads((tmp_path / "config.json").read_text()) == {
+        "enabled": True,
+        "host_url": host_url,
+        "api_key": "test-only",
+        "capture_content": content,
+        "loopback_test": False,
+    }
+    assert adapter.read_config(tmp_path)["endpoint"] == host_url + ":443/api/v1/public/traces"

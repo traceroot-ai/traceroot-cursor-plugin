@@ -5,16 +5,16 @@ from pathlib import Path
 import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
-from desktop_tracing import adapter
+from traceroot_cursor import adapter
 
 
 def config(home: Path, **changes):
     home.mkdir(mode=0o700, exist_ok=True)
     values = {
         "enabled": True,
-        "endpoint": "https://example.invalid",
-        "key": "test-only",
-        "content": True,
+        "host_url": "https://example.invalid",
+        "api_key": "test-only",
+        "capture_content": True,
         **changes,
     }
     path = home / "config.json"
@@ -80,7 +80,7 @@ def test_policy_change_invalidates_pending(tmp_path):
     config(tmp_path)
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="hello"))
     adapter.record(tmp_path, event("stop", status="completed"))
-    config(tmp_path, content=False)
+    config(tmp_path, capture_content=False)
     adapter.record(tmp_path, event("beforeSubmitPrompt", "b", prompt="private"))
     with adapter.state(tmp_path) as db:
         assert db.execute("select count(*) from batches").fetchone()[0] == 0
@@ -88,7 +88,7 @@ def test_policy_change_invalidates_pending(tmp_path):
 
 
 def test_install_roundtrip(tmp_path):
-    from desktop_tracing.cli import install
+    from traceroot_cursor.cli import install
 
     home = tmp_path / "private"
     hooks = tmp_path / "hooks.json"
@@ -114,7 +114,7 @@ def test_recover_and_disable(tmp_path):
         raw = db.execute("select payload from batches").fetchone()[0]
     root = ExportTraceServiceRequest.FromString(raw).resource_spans[0].scope_spans[0].spans[0]
     assert any(
-        a.key == "traceroot.desktop.outcome" and a.value.string_value == "interrupted"
+        a.key == "traceroot.cursor.outcome" and a.value.string_value == "interrupted"
         for a in root.attributes
     )
     config(tmp_path, enabled=False)
@@ -128,9 +128,9 @@ def test_sender_retry_same_bytes(tmp_path):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    from desktop_tracing.cli import send_once
+    from traceroot_cursor.cli import send_once
 
-    received = []
+    received, sdk = [], []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -138,6 +138,7 @@ def test_sender_retry_same_bytes(tmp_path):
             import time
 
             received.append(self.rfile.read(int(self.headers["Content-Length"])))
+            sdk.append((self.headers["x-traceroot-sdk-name"], self.headers["x-traceroot-sdk-version"]))
             self.send_response(503 if len(received) == 1 else 200)
             if len(received) == 1:
                 self.send_header("Retry-After", formatdate(time.time() + 120, usegmt=True))
@@ -150,7 +151,7 @@ def test_sender_retry_same_bytes(tmp_path):
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     try:
-        config(tmp_path, endpoint=f"http://127.0.0.1:{server.server_port}", loopback_test=True)
+        config(tmp_path, host_url=f"http://127.0.0.1:{server.server_port}", loopback_test=True)
         adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="hello"))
         adapter.record(tmp_path, event("stop", status="error"))
         send_once(tmp_path)
@@ -162,6 +163,7 @@ def test_sender_retry_same_bytes(tmp_path):
             db.execute("update batches set next_attempt=0")
         send_once(tmp_path)
         assert len(received) == 2 and received[0] == received[1]
+        assert sdk == [("traceroot-cursor", adapter.package_version())] * 2
         with adapter.state(tmp_path) as db:
             assert db.execute("select count(*) from batches").fetchone()[0] == 0
     finally:
@@ -175,7 +177,7 @@ def test_sender_retry_same_bytes(tmp_path):
     "status,reason", [(200, "accepted"), (400, "permanent_error"), (503, "retry_expired")]
 )
 def test_final_delivery_has_one_outcome(tmp_path, monkeypatch, status, reason, attempt, age):
-    from desktop_tracing import cli
+    from traceroot_cursor import cli
 
     config(tmp_path)
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="retry"))
@@ -202,7 +204,7 @@ def test_final_delivery_has_one_outcome(tmp_path, monkeypatch, status, reason, a
 
 
 def test_interrupted_final_delivery_is_not_replayed(tmp_path, monkeypatch):
-    from desktop_tracing import cli
+    from traceroot_cursor import cli
 
     config(tmp_path)
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="retry"))
@@ -226,7 +228,7 @@ def test_destination_rotation_and_reenable(tmp_path):
     config(tmp_path)
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="hello"))
     adapter.record(tmp_path, event("stop", status="completed"))
-    config(tmp_path, key="new-test-only")
+    config(tmp_path, api_key="new-test-only")
     adapter.record(tmp_path, event("beforeSubmitPrompt", "b", prompt="hello"))
     config(tmp_path, enabled=False)
     adapter.record(tmp_path, event("stop", "b", status="completed"))
@@ -240,7 +242,7 @@ def test_destination_rotation_and_reenable(tmp_path):
 def test_malformed_hooks_preserved(tmp_path):
     import pytest
 
-    from desktop_tracing.cli import install
+    from traceroot_cursor.cli import install
 
     hooks = tmp_path / "hooks.json"
     hooks.write_text("{invalid")
@@ -657,10 +659,10 @@ def test_closing_generating_chat_retains_later_terminal_observations(tmp_path, s
     spans = ExportTraceServiceRequest.FromString(payload).resource_spans[0].scope_spans[0].spans
     attrs = [{a.key: a.value.string_value for a in span.attributes} for span in spans]
     assert len(spans) == 2
-    assert attrs[0]["traceroot.desktop.outcome"] == status
+    assert attrs[0]["traceroot.cursor.outcome"] == status
     assert "late response" in attrs[0]["traceroot.span.output"]
     assert "done" in attrs[1]["traceroot.span.output"]
-    assert "traceroot.desktop.end_inferred" not in attrs[1]
+    assert "traceroot.cursor.end_inferred" not in attrs[1]
 
 
 def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path, monkeypatch):
@@ -675,8 +677,8 @@ def test_generating_chat_without_stop_uses_existing_inactivity_recovery(tmp_path
         payload = db.execute("select payload from batches").fetchone()[0]
     root = ExportTraceServiceRequest.FromString(payload).resource_spans[0].scope_spans[0].spans[0]
     attrs = {a.key: a.value.string_value for a in root.attributes}
-    assert attrs["traceroot.desktop.outcome"] == "interrupted"
-    assert attrs["traceroot.desktop.inferred"] == "true"
+    assert attrs["traceroot.cursor.outcome"] == "interrupted"
+    assert attrs["traceroot.cursor.inferred"] == "true"
 
 
 @pytest.mark.parametrize(
@@ -722,8 +724,8 @@ def test_unfinished_tool_survives_terminal_turn(tmp_path):
     child = spans[1]
     attrs = {a.key: a.value.string_value for a in child.attributes}
     assert child.parent_span_id == spans[0].span_id
-    assert attrs["traceroot.desktop.outcome"] == "unfinished"
-    assert attrs["traceroot.desktop.end_inferred"] == "true"
+    assert attrs["traceroot.cursor.outcome"] == "unfinished"
+    assert attrs["traceroot.cursor.end_inferred"] == "true"
     assert "traceroot.span.output" not in attrs
     assert child.end_time_unix_nano == spans[0].end_time_unix_nano
 
@@ -732,7 +734,7 @@ def test_unreadable_hook_payload_uses_nonblocking_failure_exit(tmp_path):
     import subprocess
     import sys
 
-    command = [sys.executable, "-m", "desktop_tracing.cli", "--home", str(tmp_path), "hook"]
+    command = [sys.executable, "-m", "traceroot_cursor.cli", "--home", str(tmp_path), "hook"]
     for payload in [
         "{invalid",
         "[]",
@@ -754,13 +756,15 @@ def test_sender_honors_retry_after_date(tmp_path, monkeypatch):
     import time
     from email.utils import formatdate
 
-    from desktop_tracing.cli import send_once
+    from traceroot_cursor.cli import send_once
 
     config(tmp_path)
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="retry"))
     adapter.record(tmp_path, event("stop", status="completed"))
     due = int(time.time()) + 120
-    monkeypatch.setattr("desktop_tracing.cli.deliver", lambda *args: (429, formatdate(due, usegmt=True)))
+    monkeypatch.setattr(
+        "traceroot_cursor.cli.deliver", lambda *args: (429, formatdate(due, usegmt=True))
+    )
     send_once(tmp_path)
     with adapter.state(tmp_path) as db:
         attempts, scheduled = db.execute("select attempts,next_attempt from batches").fetchone()
@@ -895,7 +899,7 @@ def test_long_tool_ids_keep_distinct_children(tmp_path):
 
 def test_invalid_persisted_rows_are_discarded_without_send(tmp_path, monkeypatch):
     import time
-    from desktop_tracing.cli import send_once
+    from traceroot_cursor.cli import send_once
 
     def no_send(*args, **kwargs):
         raise AssertionError("invalid state must never reach the network")
@@ -924,10 +928,10 @@ def test_invalid_persisted_rows_are_discarded_without_send(tmp_path, monkeypatch
 
 def test_installer_preserves_similar_unrelated_commands(tmp_path):
     import shlex
-    from desktop_tracing.cli import install
+    from traceroot_cursor.cli import install
 
     home = tmp_path / "private"
-    marker = f"-m desktop_tracing.cli --home {shlex.quote(str(home))} hook"
+    marker = f"-m traceroot_cursor.cli --home {shlex.quote(str(home))} hook"
     hooks = tmp_path / "hooks.json"
     sentinels = [
         {"command": "echo " + marker},
@@ -945,7 +949,7 @@ def test_installer_preserves_similar_unrelated_commands(tmp_path):
 
 def test_installer_detects_edits_during_backup(tmp_path, monkeypatch):
     import pytest
-    from desktop_tracing import cli
+    from traceroot_cursor import cli
 
     home = tmp_path / "private"
     hooks = tmp_path / "hooks.json"
@@ -968,7 +972,7 @@ def test_delivery_deadline_terminates_and_reaps_owned_child(monkeypatch):
     import subprocess
     import sys
     import time
-    from desktop_tracing import transport
+    from traceroot_cursor import transport
 
     original_popen = subprocess.Popen
     children = []
@@ -988,7 +992,7 @@ def test_delivery_deadline_terminates_and_reaps_owned_child(monkeypatch):
 
 def test_invalid_header_credentials_fail_closed(tmp_path):
     for key in ["has a space", "newline\n", "non-ascii-€", "x" * 8193]:
-        config(tmp_path, key=key)
+        config(tmp_path, api_key=key)
         assert adapter.read_config(tmp_path) is None
 
 
@@ -1002,7 +1006,7 @@ def test_nonfinite_json_numbers_are_not_persisted(tmp_path):
 
 def test_null_batch_identity_is_removed_and_next_batch_can_progress(tmp_path, monkeypatch):
     import time
-    from desktop_tracing.cli import send_once
+    from traceroot_cursor.cli import send_once
 
     config(tmp_path)
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="valid"))
@@ -1013,7 +1017,7 @@ def test_null_batch_identity_is_removed_and_next_batch_can_progress(tmp_path, mo
             (None, adapter.read_config(tmp_path)["binding"], None, "bad", time.time(), 0, 0),
         )
     sends = []
-    monkeypatch.setattr("desktop_tracing.cli.deliver", lambda *args: sends.append(args[2]) or (200, ""))
+    monkeypatch.setattr("traceroot_cursor.cli.deliver", lambda *args: sends.append(args[2]) or (200, ""))
     send_once(tmp_path)
     send_once(tmp_path)
     with adapter.state(tmp_path) as db:
@@ -1092,7 +1096,7 @@ def test_schema_token_boundaries_indexes_and_triggers_are_validated(tmp_path):
 
 def test_null_expired_turn_identity_and_invalid_clock_progress(tmp_path):
     import time
-    from desktop_tracing.cli import send_once
+    from traceroot_cursor.cli import send_once
 
     config(tmp_path)
     for malformed_events in [False, True]:
@@ -1133,7 +1137,7 @@ def test_missing_or_invalid_namespace_discards_unbound_state(tmp_path):
 
 def test_case_insensitive_state_objects_preserve_or_reject_correctly(tmp_path):
     import sqlite3
-    from desktop_tracing.cli import send_once
+    from traceroot_cursor.cli import send_once
 
     for name, definition in [
         ("valid", "create table DIAGNOSTICS (REASON TEXT PRIMARY KEY, COUNT INTEGER)"),
@@ -1223,8 +1227,8 @@ def test_conversation_generation_tools_keep_two_turns_and_root_model(tmp_path):
         assert spans[1].status.code != 2 and spans[2].status.code == 2
         for child in spans[1:]:
             assert child.parent_span_id == spans[0].span_id
-            assert span_attributes(child)["traceroot.desktop.correlation"] == "prompt_window"
-            assert span_attributes(child)["traceroot.desktop.correlation_inferred"] == "true"
+            assert span_attributes(child)["traceroot.cursor.correlation"] == "prompt_window"
+            assert span_attributes(child)["traceroot.cursor.correlation_inferred"] == "true"
 
 
 def test_late_owned_tool_never_moves_to_new_turn_or_changes_frozen_batch(tmp_path):
@@ -1251,7 +1255,7 @@ def test_late_owned_tool_never_moves_to_new_turn_or_changes_frozen_batch(tmp_pat
     adapter.record(tmp_path, scoped_event("stop", "b", status="completed"))
     turns = stored_spans(tmp_path)
     assert len(turns[0]) == len(turns[1]) == 2
-    assert span_attributes(turns[0][1])["traceroot.desktop.outcome"] == "unfinished"
+    assert span_attributes(turns[0][1])["traceroot.cursor.outcome"] == "unfinished"
     assert all("late private output" not in str(span) for turn in turns for span in turn)
     with adapter.state(tmp_path) as db:
         assert db.execute("select payload from batches order by created").fetchone()[0] == original
@@ -1313,16 +1317,16 @@ def test_known_tool_workspace_mismatch_and_direct_reuse_are_separate(tmp_path):
     adapter.record(tmp_path, scoped_event("stop", "b", status="completed"))
     first, second = stored_spans(tmp_path)
     assert len(first) == len(second) == 2
-    assert span_attributes(first[1])["traceroot.desktop.outcome"] == "unfinished"
+    assert span_attributes(first[1])["traceroot.cursor.outcome"] == "unfinished"
     assert span_attributes(second[1])["traceroot.span.output"] == '"direct result"'
-    assert span_attributes(second[1])["traceroot.desktop.correlation"] == "generation"
+    assert span_attributes(second[1])["traceroot.cursor.correlation"] == "generation"
 
 
 def test_tool_ownership_survives_policy_purge_without_content(tmp_path):
     config(tmp_path)
     adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", prompt="old private content"))
     adapter.record(tmp_path, scoped_event("preToolUse", "conversation", tool_use_id="old"))
-    config(tmp_path, content=False)
+    config(tmp_path, capture_content=False)
     adapter.record(tmp_path, scoped_event("beforeSubmitPrompt", "b", prompt="metadata canary"))
     adapter.record(
         tmp_path,
@@ -1463,3 +1467,45 @@ def test_legacy_prompt_has_no_fallback_and_long_tool_ids_remain_distinct(tmp_pat
     adapter.record(tmp_path, event("stop", status="completed"))
     spans = stored_spans(tmp_path)[0]
     assert len(spans) == 3 and spans[1].span_id != spans[2].span_id
+
+
+@pytest.mark.parametrize(
+    "content,extra,message,kind",
+    [
+        (True, {"error_message": "exit 1", "failure_type": "timeout"}, "exit 1", "timeout"),
+        (True, {"error_message": "x" * 5000}, "x" * adapter.MAX_STATUS, "error"),
+        (True, {"error_message": "password=hunter2"}, "[redacted]", "error"),
+        (True, {"failure_type": "Not a type"}, "Tool call failed: error", "error"),
+        (
+            False,
+            {"error_message": "private text", "failure_type": "permission_denied"},
+            "Tool call failed: permission_denied",
+            "permission_denied",
+        ),
+    ],
+)
+def test_failed_tool_reports_status_message_and_exception_type(tmp_path, content, extra, message, kind):
+    config(tmp_path, capture_content=content)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="hello"))
+    tool = {"tool_use_id": "tool", "tool_name": "Shell"}
+    adapter.record(tmp_path, event("preToolUse", **tool))
+    adapter.record(tmp_path, event("postToolUseFailure", duration=1, **tool, **extra))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    root, child = stored_spans(tmp_path)[0]
+    assert root.name == "Cursor Turn" and root.status.code != 2 and not root.events
+    assert child.status.code == 2 and child.status.message == message
+    assert [e.name for e in child.events] == ["exception"]
+    assert child.events[0].time_unix_nano == child.end_time_unix_nano
+    assert {a.key: a.value.string_value for a in child.events[0].attributes} == {"exception.type": kind}
+    assert ("error.message" in span_attributes(child)) == (content and "error_message" in extra)
+    assert "private text" not in str(child)
+
+
+def test_batch_scope_names_the_package_and_version(tmp_path):
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="hello"))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        payload = db.execute("select payload from batches").fetchone()[0]
+    scope = ExportTraceServiceRequest.FromString(payload).resource_spans[0].scope_spans[0].scope
+    assert (scope.name, scope.version) == ("traceroot-cursor", adapter.package_version())

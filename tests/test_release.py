@@ -78,7 +78,7 @@ def test_artifact_directory_rejects_unexpected_files(project):
 
 @pytest.fixture
 def distributions(project):
-    for name in ["desktop_tracing/__init__.py", "hooks/hooks.json", "scripts/hook.sh"]:
+    for name in ["traceroot_cursor/__init__.py", "hooks/hooks.json", "scripts/hook.sh"]:
         path = project / name
         path.parent.mkdir(exist_ok=True)
         path.write_text("synthetic fixture\n")
@@ -89,13 +89,14 @@ def distributions(project):
     wheel = directory / (stem + "-py3-none-any.whl")
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr(
-            "desktop_tracing/__init__.py", (project / "desktop_tracing/__init__.py").read_bytes()
+            "traceroot_cursor/__init__.py", (project / "traceroot_cursor/__init__.py").read_bytes()
         )
         for name in ["licenses/LICENSE", "WHEEL", "top_level.txt", "RECORD"]:
             archive.writestr(info + name, "synthetic fixture\n")
         archive.writestr(info + "METADATA", "Name: traceroot-cursor\nVersion: 0.1.0\n")
         archive.writestr(
-            info + "entry_points.txt", "[console_scripts]\ntraceroot-cursor = desktop_tracing.cli:main\n"
+            info + "entry_points.txt",
+            "[console_scripts]\ntraceroot-cursor = traceroot_cursor.cli:main\n",
         )
     sdist = directory / (stem + ".tar.gz")
     files = {
