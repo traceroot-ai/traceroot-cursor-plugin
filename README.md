@@ -4,7 +4,7 @@
 
 traceroot plugin for [Cursor](https://cursor.com) that sends per-turn traces to [traceroot](https://traceroot.ai).
 
-Each Cursor turn is traced with its prompt, tool calls, final answer, model name and outcome, grouped by conversation. It covers local desktop agents only, and Cursor does not report individual model calls or token counts, so traces do not include them.
+Each Cursor turn is traced with its prompt, tool calls, final answer, model name and outcome, grouped by conversation. It covers local desktop agents only. Cursor does not report individual model calls, and token counts are not recorded yet.
 
 ---
 
