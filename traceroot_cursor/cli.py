@@ -108,7 +108,7 @@ def send_once(home: Path) -> float | None:
         with _sender_state(home) as db:
             reconcile(db, current, time.time())
         return 0
-    code, header = deliver(current["endpoint"], current["key"], payload)
+    code, header = deliver(current["endpoint"], current["api_key"], payload)
     accepted = code == 200
     retry = code == 0 or code == 429 or 500 <= code < 600 or 200 < code < 300
     delay = min(60, 2 ** min(attempts, 6))
@@ -132,7 +132,7 @@ def send_once(home: Path) -> float | None:
 
 def launch(home: Path) -> None:
     subprocess.Popen(
-        [sys.executable, "-I", "-m", "desktop_tracing.cli", "--home", str(home), "send"],
+        [sys.executable, "-I", "-m", "traceroot_cursor.cli", "--home", str(home), "send"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -140,6 +140,7 @@ def launch(home: Path) -> None:
     )
 
 
+DEFAULT_HOST_URL = "https://app.traceroot.ai"
 UNCHANGED = object()
 WORKER_DRAIN_SECONDS = 10.0
 
@@ -218,7 +219,7 @@ def owned_hook(entry: Any, home: Path) -> bool:
     return (
         len(args) == 6
         and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?w?", Path(args[0]).name) is not None
-        and args[1:] == ["-m", "desktop_tracing.cli", "--home", str(home), "hook"]
+        and args[1:] == ["-m", "traceroot_cursor.cli", "--home", str(home), "hook"]
     )
 
 
@@ -281,7 +282,7 @@ def _install_locked(home: Path, hooks_file: Path, remove: bool) -> None:
         hooks = settings.setdefault("hooks", {})
         if not isinstance(hooks, dict) or any(not isinstance(v, list) for v in hooks.values()):
             raise ValueError("Invalid hooks file")
-        marker = f"-m desktop_tracing.cli --home {shlex.quote(str(home))} hook"
+        marker = f"-m traceroot_cursor.cli --home {shlex.quote(str(home))} hook"
         command = shlex.quote(sys.executable) + " -I " + marker
         for name in EVENTS:
             entries = hooks.get(name, [])
@@ -307,12 +308,14 @@ def _install_locked(home: Path, hooks_file: Path, remove: bool) -> None:
 def main() -> None:
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument("--home", type=Path, default=Path.home() / ".traceroot-desktop")
+    parser.add_argument("--home", type=Path, default=Path.home() / ".traceroot-cursor")
     parser.add_argument("--hooks-file", type=Path, default=Path.home() / ".cursor/hooks.json")
     parser.add_argument(
         "action", choices=["hook", "send", "install", "uninstall", "enable", "disable", "status"]
     )
-    parser.add_argument("--endpoint")
+    parser.add_argument(
+        "--host-url", default=DEFAULT_HOST_URL, help="traceroot base URL (default: %(default)s)"
+    )
     parser.add_argument("--metadata-only", action="store_true")
     parser.add_argument("--loopback-test", action="store_true")
     parser.add_argument(
@@ -351,9 +354,9 @@ def main() -> None:
         if args.action == "enable":
             config = {
                 "enabled": True,
-                "endpoint": args.endpoint,
-                "key": getpass.getpass("Dedicated project key: "),
-                "content": not args.metadata_only,
+                "host_url": args.host_url,
+                "api_key": getpass.getpass("traceroot API key: "),
+                "capture_content": not args.metadata_only,
                 "loopback_test": args.loopback_test,
             }
         configure(home, config)

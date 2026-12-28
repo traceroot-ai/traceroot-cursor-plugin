@@ -1,7 +1,7 @@
 [project]
 name = "traceroot-cursor"
 version = "0.1.0"
-description = "Opt-in local Cursor desktop agent tracing for traceroot"
+description = "Trace Cursor sessions to traceroot"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "traceroot Team" }]
@@ -9,7 +9,7 @@ requires-python = ">=3.11,<3.12"
 dependencies = ["opentelemetry-proto==1.39.1", "protobuf==6.33.6"]
 
 [project.scripts]
-traceroot-cursor = "desktop_tracing.cli:main"
+traceroot-cursor = "traceroot_cursor.cli:main"
 
 [project.urls]
 Homepage = "https://traceroot.ai"
@@ -21,7 +21,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["desktop_tracing*"]
+include = ["traceroot_cursor*"]
 namespaces = false
 
 [tool.ruff]

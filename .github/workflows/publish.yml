@@ -41,7 +41,7 @@ jobs:
         run: uv build --no-sources
 
       - name: Typecheck
-        run: uv run --no-sync mypy desktop_tracing
+        run: uv run --no-sync mypy traceroot_cursor
 
       - name: Test
         run: uv run --no-sync pytest -q

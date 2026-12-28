@@ -60,7 +60,7 @@ def artifacts(root: Path, directory: Path, value: str) -> None:
     files = {p.name for p in directory.iterdir() if not p.name.startswith(".")}
     if files != {stem + "-py3-none-any.whl", stem + ".tar.gz"}:
         raise ValueError("Expected exactly one wheel and one source archive")
-    required = {"desktop_tracing/" + p.name for p in (root / "desktop_tracing").glob("*.py")}
+    required = {"traceroot_cursor/" + p.name for p in (root / "traceroot_cursor").glob("*.py")}
     info = stem + ".dist-info/"
     with zipfile.ZipFile(directory / (stem + "-py3-none-any.whl")) as archive:
         names = set(archive.namelist())
@@ -83,7 +83,9 @@ def artifacts(root: Path, directory: Path, value: str) -> None:
         metadata = BytesParser().parsebytes(archive.read(info + "METADATA"))
         if metadata["Name"] != "traceroot-cursor" or metadata["Version"] != value:
             raise ValueError("Wheel metadata does not match release")
-        if b"traceroot-cursor = desktop_tracing.cli:main" not in archive.read(info + "entry_points.txt"):
+        if b"traceroot-cursor = traceroot_cursor.cli:main" not in archive.read(
+            info + "entry_points.txt"
+        ):
             raise ValueError("CLI entry point missing")
     with tarfile.open(directory / (stem + ".tar.gz")) as archive:
         names = set()
@@ -110,7 +112,7 @@ def artifacts(root: Path, directory: Path, value: str) -> None:
                     "hooks/hooks.json",
                 ]
                 or re.fullmatch(
-                    r"(?:desktop_tracing|tests|scripts)/[^/.][^/]*\.(?:py|sh)|docs/[^/.][^/]*\.md",
+                    r"(?:traceroot_cursor|tests|scripts)/[^/.][^/]*\.(?:py|sh)",
                     name,
                 )
                 or name

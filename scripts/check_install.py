@@ -41,7 +41,7 @@ def check(artifact: Path, uv: str) -> None:
         python = str(runtime / "bin/python")
         run(uv, "pip", "install", "--python", python, str(artifact))
         module = Path(
-            run(python, "-I", "-c", "import desktop_tracing; print(desktop_tracing.__file__)").strip()
+            run(python, "-I", "-c", "import traceroot_cursor; print(traceroot_cursor.__file__)").strip()
         )
         if not module.is_relative_to(runtime):
             raise ValueError("Imported adapter must come from the installed distribution")
@@ -58,7 +58,7 @@ def check(artifact: Path, uv: str) -> None:
             raise ValueError("Installation must preserve settings and register seven events")
         if sum(map(len, installed["hooks"].values())) != 8:
             raise ValueError("Repeated install must preserve the foreign hook without duplicates")
-        adapter_home = home / ".traceroot-desktop"
+        adapter_home = home / ".traceroot-cursor"
         if (adapter_home / "config.json").exists():
             raise ValueError("Installation must leave capture disabled")
         if (adapter_home / "python-path").read_text().strip() != python:

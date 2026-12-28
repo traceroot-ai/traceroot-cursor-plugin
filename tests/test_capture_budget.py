@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from desktop_tracing import adapter
+from traceroot_cursor import adapter
 
 
 @pytest.mark.parametrize("terminal", ["stop", "sessionEnd", "recovery"])
@@ -11,7 +11,7 @@ from desktop_tracing import adapter
 def test_sealing_preserves_combined_capture_budget(tmp_path, terminal, other_turns, accepted):
     config_path = tmp_path / "config.json"
     config_path.write_text(
-        json.dumps({"enabled": True, "endpoint": "https://example.invalid", "key": "test-only"})
+        json.dumps({"enabled": True, "host_url": "https://example.invalid", "api_key": "test-only"})
     )
     config_path.chmod(0o600)
     config = adapter.read_config(tmp_path)
