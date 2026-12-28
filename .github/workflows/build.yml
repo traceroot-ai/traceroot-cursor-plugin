@@ -1,0 +1,44 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: 0.11.25
+          python-version: 3.11.14
+
+      - name: Install dependencies
+        run: |
+          uv sync --locked
+          uv pip install pytest==8.4.2 mypy==1.19.0 twine==6.2.0
+
+      - name: Build
+        run: uv build --no-sources
+
+      - name: Typecheck
+        run: uv run --no-sync mypy desktop_tracing
+
+      - name: Test
+        run: uv run --no-sync pytest -q
+
+      - name: Verify package and installation
+        run: |
+          uv run --no-sync python scripts/release.py check --artifacts dist
+          uv run --no-sync twine check dist/*
+          uv run --no-sync python scripts/check_install.py dist
