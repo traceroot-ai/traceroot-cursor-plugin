@@ -170,6 +170,58 @@ def test_sender_retry_same_bytes(tmp_path):
         worker.join()
 
 
+@pytest.mark.parametrize("attempt,age", [(20, 0), (1, adapter.DAY - 1)])
+@pytest.mark.parametrize(
+    "status,reason", [(200, "accepted"), (400, "permanent_error"), (503, "retry_expired")]
+)
+def test_final_delivery_has_one_outcome(tmp_path, monkeypatch, status, reason, attempt, age):
+    from desktop_tracing import cli
+
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="retry"))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    start = time.time()
+    monkeypatch.setattr(time, "time", lambda: start)
+    with adapter.state(tmp_path) as db:
+        db.execute("update batches set attempts=?,created=?", (attempt - 1, start - age))
+
+    def deliver(*args):
+        # A hook can run recovery while the sender is waiting for the response.
+        monkeypatch.setattr(time, "time", lambda: start + 2)
+        adapter.record(tmp_path, event("beforeSubmitPrompt", "b", prompt="next turn"))
+        with adapter.state(tmp_path) as db:
+            assert db.execute("select attempts from batches").fetchall() == [(attempt,)]
+            assert dict(db.execute("select reason,count from diagnostics")) == {}
+        return status, ""
+
+    monkeypatch.setattr(cli, "deliver", deliver)
+    cli.send_once(tmp_path)
+    with adapter.state(tmp_path) as db:
+        assert dict(db.execute("select reason,count from diagnostics")) == {reason: 1}
+        assert db.execute("select count(*) from batches").fetchone() == (0,)
+
+
+def test_interrupted_final_delivery_is_not_replayed(tmp_path, monkeypatch):
+    from desktop_tracing import cli
+
+    config(tmp_path)
+    adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="retry"))
+    adapter.record(tmp_path, event("stop", status="completed"))
+    with adapter.state(tmp_path) as db:
+        db.execute("update batches set attempts=19")
+
+    def interrupt(*args):
+        raise InterruptedError
+
+    monkeypatch.setattr(cli, "deliver", interrupt)
+    with pytest.raises(InterruptedError):
+        cli.send_once(tmp_path)
+    assert cli.send_once(tmp_path) is None
+    with adapter.state(tmp_path) as db:
+        assert dict(db.execute("select reason,count from diagnostics")) == {"retry_expired": 1}
+        assert db.execute("select count(*) from batches").fetchone() == (0,)
+
+
 def test_destination_rotation_and_reenable(tmp_path):
     config(tmp_path)
     adapter.record(tmp_path, event("beforeSubmitPrompt", prompt="hello"))

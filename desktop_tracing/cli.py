@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,17 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterator
 
-from .adapter import EVENTS, count, parse_config, read_config, reconcile, record, recover, state
+from .adapter import (
+    EVENTS,
+    MAX_ATTEMPTS,
+    count,
+    parse_config,
+    read_config,
+    reconcile,
+    record,
+    recover,
+    state,
+)
 from .transport import deliver
 
 
@@ -48,9 +59,17 @@ def send(home: Path) -> None:
         return
 
 
+@contextmanager
+def _sender_state(home: Path) -> Iterator[sqlite3.Connection]:
+    # Under sender.lock the previous request has finished or its sender exited.
+    with state(home) as db:
+        db.execute("delete from metadata where name='in_flight'")
+        yield db
+
+
 def send_once(home: Path) -> float | None:
     now = time.time()
-    with state(home) as db:
+    with _sender_state(home) as db:
         config = read_config(home)
         recover(db, config, now)
         if config is None:
@@ -69,7 +88,7 @@ def send_once(home: Path) -> float | None:
             or len(payload) > 1024 * 1024
             or hashlib.sha256(payload).hexdigest() != checksum
             or type(attempts) is not int
-            or not 0 <= attempts < 20
+            or not 0 <= attempts < MAX_ATTEMPTS
             or type(due) not in (int, float)
             or not math.isfinite(due)
             or type(created) not in (int, float)
@@ -83,9 +102,10 @@ def send_once(home: Path) -> float | None:
         db.execute(
             "update batches set attempts=attempts+1,next_attempt=? where id=?", (now + 60, identity)
         )
+        db.execute("insert into metadata values ('in_flight',?)", (identity,))
     current = read_config(home)
     if current is None or current["binding"] != config["binding"]:
-        with state(home) as db:
+        with _sender_state(home) as db:
             reconcile(db, current, time.time())
         return 0
     code, header = deliver(current["endpoint"], current["key"], payload)
@@ -100,13 +120,13 @@ def send_once(home: Path) -> float | None:
             delay = max(delay, min(86400, retry_after))
         except (ValueError, TypeError, OverflowError):
             pass
-    with state(home) as db:
-        reconcile(db, read_config(home), time.time())
+    with _sender_state(home) as db:
         if retry:
             db.execute("update batches set next_attempt=? where id=?", (time.time() + delay, identity))
         else:
-            count(db, "accepted" if accepted else "permanent_error")
-            db.execute("delete from batches where id=?", (identity,))
+            removed = db.execute("delete from batches where id=?", (identity,)).rowcount
+            count(db, "accepted" if accepted else "permanent_error", removed)
+        reconcile(db, read_config(home), time.time())
     return 0
 
 

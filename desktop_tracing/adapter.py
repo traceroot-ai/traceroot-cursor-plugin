@@ -19,6 +19,7 @@ DAY = 86400
 MAX_TURN = 1024 * 1024
 MAX_QUEUE = 20 * MAX_TURN
 MAX_TOOLS = 4096
+MAX_ATTEMPTS = 20
 POLICY = "13:content-16KiB:metadata-secret-redaction:24h"
 CONTENT_FIELDS = ("prompt", "text", "tool_input", "tool_output", "error_message")
 EVENTS = {
@@ -289,10 +290,15 @@ def reconcile(db: sqlite3.Connection, config: dict[str, Any] | None, now: float)
             "policy_invalidated",
             db.execute(f"delete from {table} where binding is not ?", (binding,)).rowcount,
         )
+    # Hooks also reconcile while the sender is waiting for a response.
     count(
         db,
         "retry_expired",
-        db.execute("delete from batches where created < ? or attempts >= 20", (now - DAY,)).rowcount,
+        db.execute(
+            "delete from batches where (created < ? or attempts >= ?) "
+            "and not exists (select 1 from metadata where name='in_flight' and value=batches.id)",
+            (now - DAY, MAX_ATTEMPTS),
+        ).rowcount,
     )
     db.execute("delete from terminal where expires < ?", (now,))
     count(
